@@ -1,32 +1,45 @@
 # router-route
 
-面向 Linux 6.12 及以上的双栈策略路由服务。Rust 管理 nftables、策略路由、GeoIP、网卡中断和 CPU 分配。Clang 编译的 eBPF 对象嵌入可执行文件。支持 ARM64 和 x86-64-v3 及以上。项目采用 MIT 许可。
+Linux 6.12 及以上的双栈策略路由器，支持 ARM64 和 x86-64-v3 及以上。Rust 管理路由快照、规则、GeoIP、控制报文和 CPU 负载。数据平面使用 no_std Rust 和 Aya 的内核绑定编译，用户态通过 libbpf 加载嵌入的 eBPF 对象。项目采用 MIT 许可。
 
-## 安装与配置
+## 转发与访问控制
 
-安装匹配架构的 DEB 或 RPM 后先编辑 `/etc/router-route/config.toml`。软件包不会自动启动。完整模板见 [router-route.toml](router-route.toml)，也可以用 `router-route defaults` 导出。程序拒绝未知或缺失的配置字段。请预留管理通道，先核对防火墙、接口、网络命名空间、标记和路由表。
+受管接口的单播过境包自首包起由 TCX 入口处理，完成分类、会话校验、可选地址转换和重定向。没有普通 Linux 三层转发后端，不依赖 Netfilter、内核连接跟踪或 forwarding 开关。默认不写转发 sysctl，两个 forward_ipv* 选项只用于需要开启内核转发的其他服务。程序不修改 sysctl.d。物理网卡、TUN、邻居解析、主机本地收发与控制协议继续使用 Linux 接口。本机 INPUT 防火墙仍然有效。
 
-默认 eth0 是 WAN，eth1 是 LAN，所有目的地使用现有路由，IPv4 和 IPv6 地址伪装均关闭。修改 `irq.interfaces` 和 `flow.interfaces` 匹配物理网卡。不需要的功能在对应段设置 `enabled = false`。接口要提前创建，TUN 由外部应用持有。一个分流示例如下，将以下字段放入已有的 `[routing]` 段并在文件末尾追加出口段。
+**默认模板没有访问控制策略，两端均可发起可路由的连接。** 现有 nftables FORWARD 链不会过滤经 TCX 重定向的包。需要单向访问时，将 [单向防火墙示例](examples/one-way.toml) 追加到配置，修改接口名。示例允许 LAN 发起、正常回包、关联差错、WAN DHCPv4、DHCPv6、SLAAC 和邻居发现，其他新入站拒绝。允许管理网访问本机的规则应放在宽泛拒绝之前。若有远程管理、端口映射或其他网段，请先在隔离环境核对其访问需求。
+
+防火墙与选路分别按书写顺序首次命中，同一规则内所有字段同时成立。防火墙规则的 output 为 allow 或 drop，default 为未命中时的动作。strict 开启 TCP 建连和 ICMP 请求方向检查。host_input 区分送往本机和转发的包。反向路径检查 reverse_path 默认 off，loose 要求存在可用源路由，strict 还要求回源路由接口等于入口。非对称链路应先检查路由和例外流量。
+
+## 开机保护
+
+启用单向示例前，检查管理入口、WAN 续租和 IPv6 邻居发现。使用对应的 WAN 名执行 `systemctl enable --now router-route-guard@eth0.service`。服务在设备出现后、network-pre.target 之前尝试挂载。它只读取防火墙中标记 early 的 WAN 主机入站规则和显式默认动作，并维护本机发起的连接回包表。它不需要 TUN、GeoIP 数据文件或外网。没有 early 规则时不安装保护。主程序接管后完整策略优先生效。主程序退出后，固定在 bpffs 的保护仍然有效。修改早期规则后需重启对应实例，移除时使用 `systemctl disable --now router-route-guard@eth0.service`。
+
+这项保护依赖 bpffs、设备名和启动顺序。网络在 initramfs 中已启用、服务加载失败或热插拔期间可能存在空窗。它不覆盖未受管接口和主机的所有 INPUT 功能。替换已有防火墙前应核对这些边界、容器端口发布和远程管理通路。
+
+## 分流配置
+
+安装包提供 [/etc/router-route/config.toml](router-route.toml) 模板。默认 WAN 为 eth0，LAN 为 eth1，地址伪装关闭。具名出口和 LAN 须事先创建。以下示例替换已有的 routing.rules 和 default_output，并在文件末尾增加出口。direct 使用实际路由，block 显式丢弃。onlink 匹配无需网关的非默认直连路由。按需将具体端点规则置于宽泛网段规则前。
 
 ```toml
 default_output = "tunnel"
 rules = [
-  {source="192.0.2.5:1024-65535",destination="198.51.100.25:443",protocol="tcp",output="lowdelay"},
+  {local=true,service="example.service",output="direct"},
+  {local=true,process="example",output="direct"},
+  {local=true,uid=1000,output="direct"},
+  {local=true,mark=4096,output="direct"},
+  {interface="eth1",source="192.0.2.5:1024-65535",destination="198.51.100.25:443",protocol="tcp",output="lowdelay"},
   {source="[2001:db8:1::/64]:*",destination="[2001:db8:2::5]:443",protocol="udp",output="tunnel"},
-  {destination="*:123",output="uplink"}
+  {destination="*:123",protocol="udp",output="direct"},
+  {onlink=true,output="direct"},
+  {dscp=4,output="lowdelay"},
+  {protocol="47",output="tunnel"},
+  {geoip="geoip:private",not_destination_port="8000-8010",output="direct"},
+  {geoip="geoip:cn",output="direct"}
 ]
-dscp = [{value=4, output="lowdelay"}]
-direct = ["geoip:private", "geoip:cn"]
-direct_cidrs = ["192.0.2.0/24"]
-exclude_services = ["example.service"]
-exclude_processes = ["example"]
-exclude_interfaces = ["lo", "tun0", "tun1"]
-exclude_ports = [{protocol="tcp",direction="either",ports="22"}, {protocol="udp",direction="dst",ports="8000-8099"}]
 
 [routing.outputs.tunnel]
 id = 2
 interface = "tun0"
-table = 12001
 gateway4 = ""
 gateway6 = ""
 masquerade4 = false
@@ -35,67 +48,82 @@ masquerade6 = false
 [routing.outputs.lowdelay]
 id = 3
 interface = "tun1"
-table = 12002
 gateway4 = ""
 gateway6 = ""
 masquerade4 = false
 masquerade6 = false
 ```
 
-出口 ID 在 1 至 62 之间且各不相同。WAN 固定用表 0 表示保留主机路由。每个其他出口使用独立空表，物理下一跳填写对应的 gateway4 和 gateway6，点对点接口可以留空。使用 `masquerade4` 和 `masquerade6` 分别控制 LAN 到该出口的 SNAT。现有防火墙中的 NAT 规则仍然生效。
+接口按实际入口匹配，本机输出按原始出口匹配。启用 local_output 后，本机普通应用无需改代理或网关设置。Linux 完成套接字处理和初始选路，TCX 在受管设备出口对新流匹配相同的路由规则。direct 保留系统已选接口，明确选择其他出口时重定向。未进入设备出口的数据，例如回环、本地投递、无可用初始路由或被主机 OUTPUT 拦截的包，不经过此钩子。已有 TCP 会话不会因为启动服务被重新选路。
 
-程序只分类指定 LAN 的入站流量以及可选的本机输出。先排除接口、本机用户、服务、进程、标记和回包，再保护本机、广播和多播。端口排除支持 tcp、udp、sctp、dccp、udplite 的 src、dst、either。新流先按配置顺序匹配 rules，再检查 LAN/WAN 直连前缀和 direct_cidrs，然后依次检查 DSCP、GeoIP 和默认出口。显式 rules 可以覆盖默认直连网段。不要用宽泛的规则接管管理网流量。
+auto_interfaces 自动发现本网络命名空间中已启用的以太网接口、三层 TUN 和容器网桥，跳过回环和从属端口。新接口在下一次成功刷新后生效。动态接口按名称匹配，回程按会话的原始接口和 ifindex 校验。容器进程和另一命名空间的服务使用接口、地址、端口和协议匹配。masquerade4_from、masquerade6_from 按入口名或末尾通配符对发往其他以太网接口的包启用地址伪装，默认列表为空。
 
-每条规则中已填写的条件要同时成立，第一条命中即确定出口。可省略 source 或 destination，也可用星号通配地址或端口。端口范围包含两端。IPv6 附加端口时把地址或前缀放进方括号。省略 protocol 时，有端口的规则匹配 TCP、UDP、DCCP、SCTP 和 UDP-Lite，无端口时匹配所有 IP 协议。可以指定协议号字符串，或 tcp、udp、icmp、icmpv6、gre、esp、ah 等名称。DSCP 使用 0 到 63 的十进制值。已标记的连接优先恢复原有出口。管理网在其他网段时需显式加入 direct_cidrs。直连沿用主机路由和已有的防火墙。
+服务匹配 system.slice 下的单元，进程按新建套接字时的 Linux comm 匹配，mark 按掩码包含判断。协议接受 0 到 255 的十进制字符串及 tcp、udp、icmp、icmpv6、gre、esp、ah、sctp、dccp、udplite。带端口条件仅适用于有端口的协议。端口和 DSCP 没有隐含改道规则。出口 ID 在 1 至 62 之间且互异。可分别设置 masquerade4 和 masquerade6，物理备用出口可指定下一跳。地址转换的端口池应与本机服务及临时端口池分离。
 
-服务排除使用 cgroup v2 的 system.slice 直属服务，随轮询重新识别。进程排除匹配创建 socket 时的线程 comm，最多 15 字节，依赖根 cgroup 的 sock_create BPF 链接。已有 socket、其他切片和自行覆写 SO_MARK 的程序宜同时用 UID 或标记排除。exclude_marks 按掩码中所有位匹配。将外部隧道服务的出站连接排除，避免回环。程序只根据 IP 信息选路，不解析域名。
+每天按模板从 [MetaCubeX](https://github.com/MetaCubeX/meta-rules-dat/releases/tag/latest) 下载 GeoIPList。可更改 HTTPS 数据与校验文件地址、间隔、大小和重试限制。校验并解析成功后原子替换，失败保留上次可用数据。同源 SHA-256 摘要只检查一致性。离线时预置数据文件并关闭 update，或删除所有 geoip 条件。
 
-## 转发和防火墙
+## 会话和边界
 
-* 保留 Linux 的邻居解析、ARP、IPv6 NDP、ICMP 错误、分片和已有二层网桥。路由接口不会把 ARP 广播或任意以太帧送往三层 TUN。IP 转发选择不限制协议号，接收端丢弃也不会切换出口。
-* 在启动时按配置启用 IPv4 和 IPv6 转发。关闭管理开关代表要求该项预先启用。退出时保持 forwarding，不写 sysctl.d。使用 RA 的 WAN 需确认开启转发后仍能学习默认路由。
-* 保留一个完整且独占的 skb mark 和 ct mark 字节，默认是最高字节。低六位保存路径，另两位记录正反向授权。首次及两个方向尚未通过的报文正常走主机防火墙。请把 admission_priority 放在所有用于准入的 postrouting 过滤和 NAT 链之后。程序自己的表不替代主机默认拒绝策略。若依赖 netdev egress 拒绝、逐包审计、限速、IPsec、自定义 conntrack zone 或每包重新鉴权，请关闭 fast_path。
-* 已确认、见过应答、双向通过且接口匹配的普通 TCP/UDP 连接可由 TCX 入口依据内核 conntrack 元组直接重定向，支持源地址和端口转换以及逆转换。此时跳过常规三层转发与 postrouting 处理。TCP 建连和关闭、DNAT、分片、扩展头、TTL 或 MTU 异常、邻居未就绪等仍走内核。快速路径不会逐包同步 TCP 窗口、主机防火墙计数或日志。规则变更不能立即撤销现有授权，维护时先关快速路径并按需清理相关连接跟踪项。修改出口含义或复用标记前也要让旧连接过期。
-* 默认每 86400 秒从 [MetaCubeX](https://github.com/MetaCubeX/meta-rules-dat/releases/tag/latest) 更新 GeoIPList 格式的 geoip.dat。可分别设置 HTTPS 数据源、SHA-256 校验文件地址、重试和大小限制。校验及分类解析成功后原子替换，下载失败保留旧库。同源摘要只校验一致性。离线使用时预置数据库并关闭 update，不用 GeoIP 时将 direct 设为空列表。
-* `cpus = "auto"` 使用当前进程有效亲和性与在线核心的交集。CPU 集或链接变化时服务重新初始化。新流按负载选择 CPU，默认桶不超时，碰撞共用核心。活跃流不会因负载采样重新选择目标。IRQ 迁移、驱动、队列、丢包、服务重启和对端仍可能影响到达顺序。不要同时运行其他 IRQ 或 XDP 调度器。
+* 会话保存原始元组、出口、转换地址和代次。回包校验实际入口、逆向元组、存活时间和代次。TCP 跟踪握手、关闭和复位阶段，未实现序列号窗口校验、完整协议重组或应用层网关。UDP 初始使用短超时，出现回包且超过门限后续期使用长超时。ICMP 和 ICMPv6 Echo 按标识符及请求方向跟踪，差错依据引用的原始流验证。其他协议按地址对和协议号区分，不承诺单独解析每种隧道内部标识或修复协议内嵌的地址及认证数据。
+* 支持有首片关联的后续分片和有限的 IPv6 扩展头。关联缺失、无法解析或会话被驱逐时可能丢包。不会在中间节点重组或主动切分普通 IPv4 数据报。常规头部的 TTL 耗尽与超 MTU 有 ICMP 反馈，特殊头部、超长扩展链和不能分段的 GSO 报文可能丢弃。MTU 不一致时应验证实际路径。非 IP 帧交给主机链路层处理。
+* CPU auto 使用有效亲和性与在线核心交集。XDP 将新桶按负载分配到 CPUMAP，默认不迁移活跃桶。哈希碰撞共用核心。网卡、IRQ 调整和外部链路依然可能影响到达顺序。不要同时运行其他 XDP 或 IRQ 调度器。
+* 地址和路由定期刷新。启用 import_policy 后支持主表之前最多 16 条双栈合计的无条件或 fwmark 查表规则，按优先级逐表进行最长前缀匹配、选择单下一跳。复杂条件、源地址选路、多路径、VRF、端口映射、容器隔离及现有 NAT 规则不自动转换。受管接口最多 63 个。重启会清空会话。进程退出时内核解除未固定的 BPF 链接，主机原有转发设置重新生效，管理面和主机防火墙需单独保护。
 
-## 运维
+## 可选控制协议组件
 
-需要 iproute2、nftables、curl、coreutils、systemd、libbpf，以及启用 BTF、BPF、TCX、conntrack、ct mark、所用 nft 表达式和 BPF conntrack kfunc 的内核。内核版本号本身不能保证启用了这些选项。XDP 使用独占链接，退出自动解除，服务恢复自己登记的 IRQ、RPS 和路由对象。需要特权，先在隔离环境试运行。
+[IPv4](components/ipv4-relay) 和 [IPv6](components/ipv6-relay) 组件随本仓库维护，使用独立安装包和原有 systemd 服务。独立模式直接打开协议套接字。要统一收发，请在 routing.relay_io 启用 enabled，核对两个服务名，将两个服务的 RELAY_IO_SOCKET 环境变量配置为同一 socket 名，并配置启动顺序。组件 JSON 中的上下游名称须与路由配置一致。参考 [服务覆盖配置](examples/relay-io.conf)。
+
+委托模式下，主进程验证本机 Unix SEQPACKET 对端凭据、systemd 单元和接口角色。DHCP、RA、探测与邻居监听由路由进程收发，协议引擎处理租约、路由与代理邻居表。TCX 根据代理表和直连路由回答代理 ARP 和 NDP。本机自身地址的应答仍由内核负责。连接中断时引擎退出，由 systemd 重启。启用 SELinux 时需核对本地服务域的 Unix 套接字权限。可设置 socket_context 指定监听套接字的 SELinux 上下文，空字符串使用系统默认值。撤销委托时同时移除两个覆盖配置、关闭 relay_io 并重新启动相应服务。
+
+## 安装和升级
+
+软件包不会自动启用转发。安装匹配架构的 DEB 或 RPM 后编辑配置。0.1 版本升级前先用旧版本停止服务并确认旧路由规则已恢复，备份旧包和配置，用新模板迁移规则。旧版 fast_path、路由表、优先级、排除列表和独立 DSCP 字段已经移除。先保存可独立恢复的管理通道。
 
 ```sh
 cfg=/etc/router-route/config.toml
+router-route defaults
 router-route check "$cfg"
 install -d -m750 /var/lib/router-route
-router-route fetch "$cfg"   # 启用 GeoIP 时可提前获取
-router-route plan "$cfg" | nft -c -f -
+router-route fetch "$cfg"
+router-route plan "$cfg"
 router-route preview "$cfg"
-router-route probe "$cfg"   # 仅预检 CPU 和 XDP
+router-route probe "$cfg"
 systemctl enable --now router-route
-journalctl -u router-route -f
-nft list table inet router_route
-ip rule
-ip -6 rule
+journalctl -u router-route -b
 ```
 
-配置修改后重启服务。停止用 `systemctl disable --now router-route`。若进程异常退出可执行 `router-route restore` 重试清理。服务运行期间不要复用其表名、规则优先级、路由表和标记位。保留运行时目录以供恢复。
+fetch 只在使用 GeoIP 时执行。plan 读取接口、路由和数据库，probe 只测试 CPU/XDP 准备。实际挂载和完整内核验证由 run 执行。TCX 计数依次显示转发、地址转换、策略拒绝、无效、未匹配、MTU 与超时反馈、修改失败和关联差错。
 
 ## 本地构建和验证
 
-在 Debian 13 或同版本 WSL 安装 Rust 1.85 以上、Cargo、Clang、GCC、Linux UAPI 头、libbpf 开发包、libelf、zlib、pkg-config、rpm 和 dpkg-dev。交叉编译还需目标架构 Rust 标准库、对应 GCC 交叉链接器和目标架构的 libbpf 等库。在 x86_64 上可用 rustup 安装 aarch64-unknown-linux-gnu 目标和 Debian 的 gcc-aarch64-linux-gnu、libbpf-dev:arm64。Rust 版本以锁文件中依赖的最低要求为准。
+使用 Debian 13 或同版本 WSL，安装 GCC、Linux UAPI 头、libbpf 开发包、libelf、zlib、pkg-config、rpm、dpkg-dev、iproute2、ping、Python 3、python3-z3。主程序使用 Rust 1.85 以上，跨架构编译需目标 Rust 标准库、目标 GCC 和 libbpf。可选组件使用 Rust 1.100.1 和两个 musl 目标。测试需要 root、网络和挂载命名空间、veth、TUN、cgroup v2 以及 nftables 计数器。
 
 ```sh
+rustup toolchain install nightly --component rust-src,rustfmt
+cargo install bpf-linker --version 0.13.0 --locked
+cargo +nightly fmt --manifest-path bpf/Cargo.toml --check
+bash build-bpf.sh target/ebpf
+export ROUTER_BPF_DIR="$PWD/target/ebpf"
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
-bash build-release.sh
-bash package.sh
-(cd dist && sha256sum -c SHA256SUMS)
-verus --crate-type lib src/rules.rs
+verus --crate-type lib --no-cheating src/rules.rs
+verus --crate-type lib --no-cheating bpf/src/decision.rs
 python3 tests/prove.py
+bash build-release.sh x86_64 aarch64
+bash package.sh
+rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+bash build-relays.sh
+(cd dist && sha256sum -c SHA256SUMS && sha256sum -c RELAY-SHA256SUMS)
+for p in components/*; do (cd "$p" && cargo test --locked && bash tools/verify.sh); done
 bin=target/x86_64-unknown-linux-gnu/release/router-route
-sudo bash tests/netns.sh "$bin"
-sudo env TEST_DB=/var/lib/router-route/geoip.dat bash tests/route.sh "$bin"
+sudo env ROUTER_BPF_DIR="$ROUTER_BPF_DIR" bash tests/netns.sh "$bin"
+sudo env TEST_DB=/var/lib/router-route/geoip.dat \
+    RELAY4="$PWD/target/protocols/x86_64-unknown-linux-musl/release/ipv4-relay" \
+    RELAY6="$PWD/target/protocols/x86_64-unknown-linux-musl/release/ipv6-relay" \
+    bash tests/route.sh "$bin"
 ```
 
-脚本支持 CARGO_TARGET_DIR。两项集成测试需 Linux 网络与挂载命名空间、veth、TUN、ping、Python 3 和 root 权限，在专用测试机运行。后者短暂附加测试用 cgroup 程序。TEST_DB 可选。Verus 直接验证 Rust 的 CPU 资格、迁移门槛、路径编号和标记函数，并验证桶锁与双向准入模型。Z3 通过 python3-z3 验证位运算和状态不变式。前提包括桶更新串行化、标记位初始为空且独占、只有对应方向实际放行后才可设置其授权位。证明不覆盖外部软件、编译器、内核、硬件和完整 eBPF 指令序列。
+未设置 ROUTER_BPF_DIR 时 Cargo 自动调用 build-bpf.sh。设置该变量时每次修改 bpf 源码后先重新生成对象。BPF_TOOLCHAIN 可指定带 rust-src 的 nightly 工具链。发布构建在 WSL 中使用 rustc 1.103.0-nightly、bpf-linker 0.13.0 和 bpfel v3，测试计数程序单独编译，不在守护进程中运行。
+
+Verus 直接检查数据平面的默认动作、出口选择、接口身份与 CPU 重选条件，控制平面中生成 TCP、UDP、ICMP、反向校验和准入决策表的函数，以及组件的协议判断和记录长度边界。CPU 桶证明假设单桶加锁，报文证明假设输入元组、方向、单调时钟与表索引正确。Z3 另检查 CPU 和规则优先级模型。证明范围不覆盖内核、硬件、外部组件或整个 eBPF 指令序列。

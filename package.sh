@@ -25,8 +25,9 @@ for arch in aarch64 x86_64; do
     install -Dm755 "$exe" "$p/usr/sbin/router-route"
     install -Dm644 router-route.toml "$p/etc/router-route/config.toml"
     install -Dm644 router-route.service "$p/usr/lib/systemd/system/router-route.service"
-    for f in README.md LICENSE router-route.toml bpf/router.bpf.c bpf/fast.bpf.c; do
-        install -Dm644 "$f" "$p/usr/share/doc/router-route/$(basename "$f")"
+    install -Dm644 router-route-guard@.service "$p/usr/lib/systemd/system/router-route-guard@.service"
+    for f in README.md examples/one-way.toml examples/relay-io.conf LICENSE LICENSE-RELAY router-route.toml bpf/Cargo.toml bpf/Cargo.lock bpf/src/*.rs; do
+        install -Dm644 "$f" "$p/usr/share/doc/router-route/$f"
     done
     rpmbuild -bb --target "$arch" --define "_topdir $root" \
         --define "_buildhost localhost" --define "flow_version $v" \
@@ -41,7 +42,7 @@ Architecture: $deb
 Maintainer: Router Route maintainers <maintainers@example.org>
 Section: net
 Priority: optional
-Depends: libc6 (>= 2.34), libgcc-s1, libbpf1 (>= 1.4), systemd, iproute2, nftables, curl, coreutils
+Depends: libc6 (>= 2.34), libgcc-s1, libbpf1 (>= 1.4), systemd, iproute2, curl, coreutils
 Description: Dual-stack policy routing and CPU steering ($level, Linux 6.12+)
  Review /etc/router-route/config.toml before enabling the service.
 EOF

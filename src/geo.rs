@@ -31,10 +31,6 @@ impl Networks {
         }
         Ok(())
     }
-    pub fn cidr(&mut self, s: &str) -> Result<()> {
-        let (ip, n) = s.split_once('/').context("expected CIDR")?;
-        self.add(ip.parse()?, n.parse()?)
-    }
 }
 
 fn varint(s: &mut &[u8]) -> Result<u64> {

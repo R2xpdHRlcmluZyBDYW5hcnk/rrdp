@@ -18,11 +18,6 @@ verus! {
         id > 0 && id < 63
     }
 
-    pub fn stamp(reply: bool) -> (flag: u32)
-        ensures (reply && flag == 128) || (!reply && flag == 64),
-    {
-        if reply { 128 } else { 64 }
-    }
 
     pub fn allowed(online: bool, effective: bool, auto: bool, requested: bool) -> (out: bool)
         ensures out == (online && effective && (auto || requested)),
@@ -57,7 +52,7 @@ verus! {
     }
 }
 
-// Model of the C critical section under a single slot lock. This is not a
+// Model of the XDP critical section under a single slot lock. This is not a
 // proof about NIC ordering, a compiler, or the Linux CPUMAP implementation.
 #[cfg(verus_keep_ghost)]
 verus! {
@@ -85,18 +80,75 @@ verus! {
     }
 }
 
-#[cfg(verus_keep_ghost)]
+// TCP low flag bits as encoded in the wire header. 0 rejects an event.
+// States 1..5 mean SYN sent, SYN acknowledged, open, closing, reset.
 verus! {
-    // The reserved byte starts clean. Only a successful hook may stamp its direction.
-    pub fn admission(id: u32, original: bool, reply: bool) -> (byte: u32)
-        requires 1 <= id <= 62,
-        ensures
-            byte <= 254,
-            byte >= 192 <==> original && reply,
-            byte % 64 == id,
+    pub fn transition(state:u32, reply:bool, syn:bool, ack:bool, fin:bool, rst:bool) -> (next:u32)
+        ensures next <= 5
+          && ((state != 0 || next == 0) || (!reply && syn && !ack && !fin && !rst && next == 1))
+          && (state != 0 || !reply || next == 0)
+          && (state != 1 || next != 2 || (reply && syn && ack && !fin && !rst))
+          && (next != 3 || state == 3 || (state == 2 && !reply && ack && !syn && !fin && !rst))
+          && (!(syn && (fin || rst)) || next == 0)
+          && (state < 5 || next == 0)
+          && (state != 4 || next == 0 || next >= 4),
     {
-        let a = if original { stamp(false) } else { 0 };
-        let b = if reply { stamp(true) } else { 0 };
-        id + a + b
+        if state >= 5 || (syn && (fin || rst)) || (fin && rst) { 0 }
+        else if state == 0 { if !reply && syn && !ack { 1 } else { 0 } }
+        else if rst { if state >= 3 || ack { 5 } else { 0 } }
+        else if syn {
+            if state <= 2 && reply && ack { 2 }
+            else if state <= 2 && !reply && !ack { state }
+            else if state == 3 && reply && ack { 3 }
+            else { 0 }
+        }
+        else if !ack || state == 1 || (state == 2 && reply) { 0 }
+        else if fin || state == 4 { 4 }
+        else { 3 }
+    }
+
+    pub fn permit(reverse:bool, live:bool, matched:bool, allow:bool) -> (ok:bool)
+        ensures (ok == (if reverse { live } else { matched && allow }))
+            && (!reverse || !ok || live),
+    {
+        if reverse { live } else { matched && allow }
+    }
+}
+
+verus! {
+    pub fn control_role(kind:u32, v4:bool, v6:bool, upstream:bool) -> (ok:bool)
+        ensures ok == ((v4 && (kind == 1 || (kind == 2 && upstream)))
+                     || (v6 && 3 <= kind && kind <= 6)),
+    {
+        if kind <= 2 { v4 && (kind == 1 || (kind == 2 && upstream)) }
+        else { v6 && kind <= 6 }
+    }
+}
+
+// Values used in the eBPF decision tables. The packet parser supplies
+// address family, validated wire identity, direction and monotonic time.
+verus! {
+    pub fn stream_timeout(replied:bool, past_threshold:bool, short:u32, long:u32) -> (seconds:u32)
+        ensures seconds == (if replied && past_threshold {long} else {short}),
+    {
+        if !replied || !past_threshold {short} else {long}
+    }
+
+    pub fn echo_valid(strict:bool, response:bool, reverse:bool, live:bool) -> (ok:bool)
+        ensures ok == (!strict || (response == reverse && (!response || live))),
+    {
+        !strict || (if response {reverse && live} else {!reverse})
+    }
+
+    pub fn rpf(mode:u32, route:bool, symmetric:bool) -> (ok:bool)
+        ensures ok == (mode == 0 || (route && (mode == 1 || (mode == 2 && symmetric)))),
+    {
+        mode == 0 || (mode == 1 && route) || (mode == 2 && route && symmetric)
+    }
+
+    pub fn reply_live(same_generation:bool,same_port:bool,same_address:bool,same_zone:bool,expired:bool) -> (live:bool)
+        ensures live == (same_generation && same_port && same_address && same_zone && !expired),
+    {
+        if expired {false} else {same_generation && same_zone && same_port && same_address}
     }
 }

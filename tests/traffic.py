@@ -2,6 +2,18 @@
 import fcntl, os, socket as s, struct, sys, time
 
 role = sys.argv[1]
+if role == "second":
+    import select
+    fd = os.open("/dev/net/tun", os.O_RDWR)
+    fcntl.ioctl(fd, 0x400454ca, struct.pack("16sH", b"other0", 0x1001))
+    end=time.monotonic()+3
+    while time.monotonic()<end and select.select([fd],[],[],3)[0]:
+        p=os.read(fd,65536)
+        if p[0]>>4==4 and p[1]>>2==5 and p[9]==1:
+            print("second TUN PASS")
+            sys.exit(0)
+    raise AssertionError("wrong secondary route")
+
 if role == "tun":
     fd = os.open("/dev/net/tun", os.O_RDWR)
     fcntl.ioctl(fd, 0x400454ca, struct.pack("16sH", b"alt0", 0x1001))

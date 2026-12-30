@@ -7,7 +7,7 @@ Requires: systemd
 Requires: libbpf >= 1.4
 Requires: glibc >= 2.34
 Requires: libgcc
-Requires: iproute, nftables, curl, coreutils
+Requires: iproute, curl, coreutils
 AutoReqProv: no
 %global debug_package %{nil}
 %global _build_id_links none
@@ -26,6 +26,7 @@ cp -a %{_sourcedir}/payload/. %{buildroot}/
 %dir %attr(0755,root,root) /etc/router-route
 %config(noreplace) %attr(0644,root,root) /etc/router-route/config.toml
 %attr(0644,root,root) /usr/lib/systemd/system/router-route.service
+%attr(0644,root,root) /usr/lib/systemd/system/router-route-guard@.service
 %dir /usr/share/doc/router-route
 /usr/share/doc/router-route/*
 

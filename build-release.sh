@@ -1,5 +1,5 @@
 #!/bin/bash
-# Debian 13 builder, GCC multiarch + Clang BPF backend, stable Rust.
+# Debian 13 builder, GCC multiarch + Rust nightly BPF backend, stable Rust.
 set -euo pipefail
 cd "$(dirname "$0")"
 export CARGO_TARGET_DIR=$(realpath -m "${CARGO_TARGET_DIR:-target}")

@@ -1,15 +1,30 @@
 //! Match both endpoints of a packet. Render only parsed, canonical values.
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
-use std::{fmt::Write as _, net::IpAddr};
+use std::net::IpAddr;
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Clone, Debug, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Rule {
-    source: Option<String>,
-    destination: Option<String>,
-    protocol: Option<String>,
+    #[serde(default)]
+    pub early: bool,
+    pub source: Option<String>,
+    pub destination: Option<String>,
+    pub protocol: Option<String>,
     pub output: String,
+    pub dscp: Option<u8>,
+    pub interface: Option<String>,
+    pub process: Option<String>,
+    pub service: Option<String>,
+    pub mark: Option<u32>,
+    pub uid: Option<u32>,
+    pub geoip: Option<String>,
+    pub onlink: Option<bool>,
+    pub local: Option<bool>,
+    pub not_destination_port: Option<String>,
+    pub icmp_type: Option<u8>,
+    pub hop_limit: Option<u8>,
+    pub host_input: Option<bool>,
 }
 
 #[derive(Default)]
@@ -64,29 +79,48 @@ fn endpoint(value: Option<&str>) -> Result<Endpoint> {
     Ok(Endpoint { addr, port })
 }
 
+pub fn words(ip: IpAddr) -> [u32; 4] {
+    match ip {
+        IpAddr::V4(a) => [u32::from_ne_bytes(a.octets()), 0, 0, 0],
+        IpAddr::V6(a) => a
+            .segments()
+            .chunks_exact(2)
+            .map(|p| ((u32::from(p[0]) << 16) | u32::from(p[1])).to_be())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap(),
+    }
+}
+
 impl Rule {
-    pub fn expression(&self) -> Result<String> {
+    // Native ABI shared with struct filter in the BPF object.
+    pub fn encode(&self, action: u32) -> Result<[u32; 38]> {
         let a = endpoint(self.source.as_deref())?;
         let b = endpoint(self.destination.as_deref())?;
-        let mut s = String::new();
-        let mut family = None;
-        for (side, e) in [("s", &a), ("d", &b)] {
+        let mut w = [0u32; 38];
+        let has_ports = a.port.is_some() || b.port.is_some() || self.not_destination_port.is_some();
+        for (i, e) in [a, b].into_iter().enumerate() {
+            let offset = i * 8;
             if let Some((ip, prefix)) = e.addr {
-                let f = if ip.is_ipv4() { "ip" } else { "ip6" };
-                ensure!(
-                    family.is_none_or(|old| old == f),
-                    "mixed endpoint address families"
-                );
-                family = Some(f);
-                write!(s, "{f} {side}addr {ip}/{prefix} ")?;
+                let f = if ip.is_ipv4() { 4 } else { 6 };
+                ensure!(w[20] == 0 || w[20] == f, "mixed endpoint address families");
+                w[20] = f;
+                for (j, x) in words(ip).iter().enumerate() {
+                    let n = (prefix as u32).saturating_sub(j as u32 * 32).min(32);
+                    let mask = u32::MAX.checked_shl(32 - n).unwrap_or(0).to_be();
+                    w[offset + j] = x & mask;
+                    w[offset + 4 + j] = mask;
+                }
+            }
+            if let Some((lo, hi)) = e.port {
+                w[16 + i * 2] = lo as u32;
+                w[17 + i * 2] = hi as u32 + 1;
             }
         }
-        let has_ports = a.port.is_some() || b.port.is_some();
-        match self.protocol.as_deref() {
-            Some("any") | None if has_ports => s.push_str("meta l4proto { 6, 17, 33, 132, 136 } "),
-            Some("any") | None => (),
-            Some(proto) => {
-                let n = match proto {
+        w[21] = match self.protocol.as_deref() {
+            None | Some("any") => 0,
+            Some(s) => {
+                let n = match s {
                     "tcp" => 6,
                     "udp" => 17,
                     "dccp" => 33,
@@ -97,26 +131,58 @@ impl Rule {
                     "gre" => 47,
                     "esp" => 50,
                     "ah" => 51,
-                    p => p.parse::<u8>().context("invalid IP protocol")?,
+                    n => n.parse::<u8>().context("invalid IP protocol")?,
                 };
                 ensure!(
                     !has_ports || matches!(n, 6 | 17 | 33 | 132 | 136),
                     "protocol without ports"
                 );
-                write!(s, "meta l4proto {n} ")?;
+                u32::from(n) + 1
             }
+        };
+        if let Some(d) = self.dscp {
+            ensure!(d < 64, "DSCP out of range");
+            w[23] = u32::from(d) + 1;
         }
-        for (side, e) in [("s", &a), ("d", &b)] {
-            if let Some((lo, hi)) = e.port {
-                write!(s, "th {side}port {lo}")?;
-                if hi != lo {
-                    write!(s, "-{hi}")?;
-                }
-                s.push(' ');
-            }
+        if let Some(m) = self.mark {
+            ensure!(m != 0, "empty mark");
+            w[24] = m;
         }
-        ensure!(!s.is_empty(), "empty endpoint rule, use default_output");
-        Ok(s)
+        if let Some(uid) = self.uid {
+            w[25] = uid;
+            w[26] = 1;
+        }
+        if let Some(v) = self.local {
+            w[27] = if v { 2 } else { 1 };
+        }
+        if let Some(v) = self.onlink {
+            w[28] = if v { 2 } else { 1 };
+        }
+        if let Some(v) = &self.not_destination_port {
+            let (lo, hi) = ports(v)?;
+            w[29] = u32::from(lo);
+            w[30] = u32::from(hi) + 1;
+        }
+        w[31] = self.interface.is_some() as u32;
+        w[32] = self.process.is_some() as u32;
+        w[33] = self.service.is_some() as u32;
+        w[34] = self.geoip.is_some() as u32;
+        if let Some(t) = self.icmp_type {
+            ensure!(matches!(w[21], 2 | 59), "ICMP protocol required");
+            w[35] = t as u32 + 1;
+        }
+        if let Some(t) = self.hop_limit {
+            w[36] = t as u32 + 1;
+        }
+        if let Some(v) = self.host_input {
+            w[37] = if v { 2 } else { 1 };
+        }
+        ensure!(
+            w[20] != 0 || w[21] != 0 || has_ports || w[23..].iter().any(|&i| i != 0),
+            "empty rule"
+        );
+        w[22] = action;
+        Ok(w)
     }
 }
 
@@ -129,21 +195,21 @@ mod tests {
             destination: Some(b.into()),
             protocol: proto.map(String::from),
             output: "out".into(),
+            ..Default::default()
         }
     }
     #[test]
     fn both_families() {
-        assert_eq!(make("192.0.2.1:3000","198.51.100.0/24:80-90",Some("tcp")).expression().unwrap(),"ip saddr 192.0.2.1/32 ip daddr 198.51.100.0/24 meta l4proto 6 th sport 3000 th dport 80-90 ");
-        assert_eq!(
-            make("[2001:db8::/64]:*", "[2001:db8:1::1]:443", Some("udp"))
-                .expression()
-                .unwrap(),
-            "ip6 saddr 2001:db8::/64 ip6 daddr 2001:db8:1::1/128 meta l4proto 17 th dport 443 "
-        );
-        assert!(make("*", "*:123", None)
-            .expression()
-            .unwrap()
-            .contains("th dport 123"));
+        let v = make("192.0.2.1:3000", "198.51.100.0/24:80-90", Some("tcp"))
+            .encode(3)
+            .unwrap();
+        assert_eq!(&v[16..23], &[3000, 3001, 80, 91, 4, 7, 3]);
+        assert_eq!(v[12], 0xffffff00u32.to_be());
+        let v = make("[2001:db8::/64]:*", "[2001:db8:1::1]:443", Some("udp"))
+            .encode(1)
+            .unwrap();
+        assert_eq!(&v[16..23], &[0, 0, 443, 444, 6, 18, 1]);
+        assert_eq!(make("*", "*:65535", None).encode(0).unwrap()[19], 65536);
     }
     #[test]
     fn reject_bad_rules() {
@@ -156,8 +222,8 @@ mod tests {
             ("*", "*"),
             ("[::1]bad", "*"),
         ] {
-            assert!(make(a, b, None).expression().is_err());
+            assert!(make(a, b, None).encode(0).is_err());
         }
-        assert!(make("*", "*:443", Some("icmp")).expression().is_err());
+        assert!(make("*", "*:443", Some("icmp")).encode(0).is_err());
     }
 }

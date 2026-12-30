@@ -1,4 +1,5 @@
 """Z3 proof obligations for the state machine, not a network order proof."""
+from z3 import Not, Bool
 from z3 import (And, BitVecs, BitVecVal, If, Ints, Or, Solver, UGT, UGE, unsat)
 
 def prove(name, assumptions, violation):
@@ -43,23 +44,6 @@ move = And(now >= until, source >= threshold, source >= dest + gap, streak >= mi
 prove('normal migration strictly improves sampled load and respects cooldown',
       [move, gap > 0, dest == best],
       Or(dest >= source, now < until, streak < minimum, best > source - gap))
-
-# A reserved mark byte, no other writer. Prove the exact bitwise operations,
-# including mark shifts other than the default and duplicated grants.
-from z3 import LShR, ULE, Not, Bool
-orig, route, shift = BitVecs('orig route shift',32)
-first, back = Bool('first'), Bool('back')
-reserved = 255 << shift
-initial = (orig & ~reserved) | (route << shift)
-stamp = initial | If(first,64 << shift,0) | If(back,128 << shift,0)
-byte = LShR(stamp,shift) & 255
-ok = [ULE(shift,24),UGE(route,1),ULE(route,62)]
-prove('both admissions required, route and outside marks preserved',ok,
-      Or((byte & 63) != route, (byte & 192 == 192) != And(first,back),
-         (stamp & ~reserved) != (orig & ~reserved)))
-prove('one direction repeated cannot authorize reverse traffic',ok+[Not(back)],
-      LShR(stamp | (64 << shift),shift) & 192 == 192)
-
 
 # Two successive rules followed by a symbolic suffix. Every condition that
 # was omitted in the configuration is represented by a true predicate.

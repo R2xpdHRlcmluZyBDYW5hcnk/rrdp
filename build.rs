@@ -1,53 +1,37 @@
-use std::{env, path::PathBuf, process::Command};
+use std::{env, fs, path::PathBuf, process::Command};
 
 fn main() {
-    let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
     assert!(
-        matches!(arch.as_str(), "aarch64" | "x86_64")
-            && env::var("CARGO_CFG_TARGET_OS").unwrap() == "linux"
+        matches!(
+            env::var("CARGO_CFG_TARGET_ARCH").unwrap().as_str(),
+            "x86_64" | "aarch64"
+        ) && env::var("CARGO_CFG_TARGET_OS").unwrap() == "linux"
     );
-    println!("cargo:rerun-if-changed=bpf/router.bpf.c");
-    println!("cargo:rerun-if-env-changed=CLANG");
-    println!("cargo:rerun-if-env-changed=CPATH");
-    let triple = Command::new("gcc")
-        .arg("-print-multiarch")
-        .output()
-        .expect("gcc");
-    let include = format!(
-        "/usr/include/{}",
-        String::from_utf8(triple.stdout).unwrap().trim()
-    );
-    for name in ["router", "fast"] {
-        println!("cargo:rerun-if-changed=bpf/{name}.bpf.c");
-        let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(format!("{name}.bpf.o"));
-        let mut clang = Command::new(env::var("CLANG").unwrap_or_else(|_| "clang".into()));
-        if let Some(paths) = env::var_os("CPATH") {
-            for path in env::split_paths(&paths).filter(|p| p.is_absolute()) {
-                clang.arg(format!(
-                    "-fdebug-prefix-map={}=/usr/include",
-                    path.display()
-                ));
-            }
-        }
-        let ok = clang
-            .args([
-                "-O2",
-                "-g",
-                "-Wall",
-                "-Werror",
-                "-target",
-                "bpfel",
-                "-mcpu=v3",
-                "-fdebug-compilation-dir=.",
-                "-I",
-                &include,
-                "-c",
-                &format!("bpf/{name}.bpf.c"),
-                "-o",
-            ])
-            .arg(out)
+    println!("cargo:rerun-if-changed=bpf/src");
+    println!("cargo:rerun-if-changed=bpf/Cargo.lock");
+    println!("cargo:rerun-if-changed=bpf/Cargo.toml");
+    println!("cargo:rerun-if-env-changed=ROUTER_BPF_DIR");
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let dir = if let Some(dir) = env::var_os("ROUTER_BPF_DIR") {
+        PathBuf::from(dir)
+    } else {
+        println!("cargo:rerun-if-changed=build-bpf.sh");
+        let status = Command::new("bash")
+            .arg("build-bpf.sh")
+            .arg(out.join("bpf"))
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("RUSTC")
+            .env_remove("RUSTDOC")
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("CARGO_BUILD_TARGET")
             .status()
-            .expect("clang with BPF backend");
-        assert!(ok.success(), "XDP compile failed");
+            .expect("Rust BPF build");
+        assert!(status.success(), "Rust BPF compilation failed");
+        out.join("bpf")
+    };
+    for name in ["router", "fast"] {
+        let src = dir.join(format!("{name}.o"));
+        println!("cargo:rerun-if-changed={}", src.display());
+        fs::copy(src, out.join(format!("{name}.bpf.o"))).unwrap();
     }
 }

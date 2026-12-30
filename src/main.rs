@@ -3,6 +3,7 @@ mod endpoint;
 mod fast;
 mod geo;
 mod policy;
+mod relay_io;
 mod route;
 mod rules;
 mod xdp;
@@ -135,11 +136,17 @@ fn monitor(cfg: &Config, mode: &str) -> Result<()> {
 }
 
 fn cleanup() -> Result<()> {
-    route::restore().and(device::restore())
+    device::restore()
 }
 fn main() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.as_slice() {
+        [cmd, iface, path] if cmd == "guard" => {
+            kernel()?;
+            let cfg = Config::parse(&fs::read_to_string(path)?)?;
+            fast::guard(iface, &cfg.routing)
+        }
+        [cmd, iface] if cmd == "unguard" => fast::unguard(iface),
         [cmd] if cmd == "defaults" => {
             print!("{TEMPLATE}");
             Ok(())

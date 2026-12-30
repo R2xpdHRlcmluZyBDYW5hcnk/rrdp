@@ -151,19 +151,17 @@ fn reject_ambiguous_policy_and_untrusted_tokens() {
     for (key, replacement) in [
         ("id = 1", "id = 63"),
         ("id = 1", "id = 0"),
-        ("mark_shift = 24", "mark_shift = 25"),
-        ("exclude_marks = []", "exclude_marks = [16777216]"),
-        (
-            "exclude_ports = []",
-            r#"exclude_ports = [{direction="dst",protocol="tcp",ports="1; accept"}]"#,
-        ),
-        (
-            "exclude_interfaces = [\"lo\"]",
-            r#"exclude_interfaces = ["foo;bar"]"#,
-        ),
-        ("dscp = []", r#"dscp = [{value=64,output="uplink"}]"#),
-        ("dscp = []", r#"dscp = [{value=4,output="missing"}]"#),
-        ("admission_priority = 300", "admission_priority = 99"),
+        ("onlink=true", "process=\"bad;name\""),
+        ("onlink=true", "destination=\"*:1; accept\""),
+        ("onlink=true", "interface=\"foo;bar\""),
+        ("onlink=true", "dscp=64"),
+        ("onlink=true", "protocol=\"256\""),
+        ("onlink=true", "mark=0"),
+        ("onlink=true", "service=\"invalid\""),
+        ("onlink=true", "protocol=\"gre\",destination=\"*:80\""),
+        ("nat_attempts = 16", "nat_attempts = 0"),
+        ("sessions = 65536", "sessions = 0"),
+        ("udp_seconds = 30", "udp_seconds = 0"),
         ("interval_seconds = 86400", "interval_seconds = 0"),
     ] {
         assert!(

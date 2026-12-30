@@ -31,15 +31,21 @@ idle_ms = 0
 # five_tuple 支持普通 TCP/UDP。endpoints 以两端地址分组，适合分片。
 key = "five_tuple"
 
-# Routing starts only after interfaces, GeoIP data and marks have been checked.
+# Routing starts only after interfaces, GeoIP data and policies have been checked.
 [routing]
 enabled = true
 lan = "eth1"
 wan = "eth0"
 local_output = true
-forward_ipv4 = true
-forward_ipv6 = true
-fast_path = true
+auto_interfaces = true
+import_policy = true
+# Apply source NAT only from selected interfaces towards Ethernet outputs.
+# Accepts interface names and trailing wildcards, for example ["br-*"].
+masquerade4_from = []
+masquerade6_from = []
+reverse_path = "off"
+forward_ipv4 = false
+forward_ipv6 = false
 geoip_file = "/var/lib/router-route/geoip.dat"
 update = true
 interval_seconds = 86400
@@ -48,34 +54,46 @@ timeout_seconds = 120
 max_bytes = 67108864
 url = "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.dat"
 checksum_url = "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.dat.sha256sum"
-direct = ["geoip:private", "geoip:cn"]
-direct_cidrs = []
-exclude_interfaces = ["lo"]
-exclude_services = []
-exclude_processes = []
-exclude_uids = []
-exclude_marks = []
-# Example: [{ protocol = "tcp", direction = "dst", ports = "8000-8099" }]
-exclude_ports = []
-# One reserved byte of packet and connection marks, no overlap with other consumers.
-mark_shift = 24
-rule_priority = 11000
-classification_priority = -145
-admission_priority = 300
-nat_priority = 100
-default_output = "uplink"
-# Example: [{ value = 4, output = "alternate" }]
-# Ordered endpoint rules. Combine source and destination within one entry.
-# Example: [{source="192.0.2.0/24:1024-65535", destination="198.51.100.10:443", protocol="tcp", output="uplink"}]
-rules = []
-dscp = []
-# Keys are logical names. WAN always uses existing routes.
-# For another egress add [routing.outputs.alternate] with a unique id and table.
+default_output = "direct"
+# First match wins. All conditions in one rule must match.
+# Example: {source="192.0.2.0/24:1024-65535",destination="198.51.100.10:443",protocol="tcp",output="direct"}
+rules = [
+    {onlink=true,output="direct"},
+    {geoip="geoip:private",output="direct"},
+    {geoip="geoip:cn",output="direct"},
+]
+# Keys are logical names. WAN follows the main routing table snapshot.
+# For another egress add [routing.outputs.alternate] with a unique id.
 [routing.outputs.uplink]
 id = 1
 interface = "eth0"
-table = 0
 gateway4 = ""
 gateway6 = ""
 masquerade4 = false
 masquerade6 = false
+
+# Optional access policy in examples/one-way.toml. Absent policy allows both directions.
+[routing.conntrack]
+sessions = 65536
+prefixes = 131072
+fragments = 4096
+fragment_seconds = 15
+handshake_seconds = 60
+established_seconds = 432000
+closing_seconds = 120
+udp_seconds = 30
+udp_stream_seconds = 120
+udp_stream_after_seconds = 2
+icmp_seconds = 30
+icmpv6_seconds = 30
+other_seconds = 60
+nat_port_min = 61000
+nat_port_max = 65535
+nat_attempts = 16
+
+[routing.relay_io]
+enabled = false
+socket = "router-route.control"
+socket_context = ""
+ipv4_service = "ipv4-relay.service"
+ipv6_service = "ipv6-relay.service"

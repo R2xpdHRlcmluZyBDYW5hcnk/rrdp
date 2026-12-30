@@ -1,6 +1,6 @@
 [package]
 name = "router-route"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.85"
 publish = false
@@ -9,6 +9,8 @@ license = "MIT"
 [dependencies]
 anyhow = "1"
 libc = "0.2"
+nix = { version = "0.32", features=["poll","socket","net","uio"] }
+socket2 = { version = "0.6", features=["all"] }
 libbpf-sys = { version = "=1.5.1", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

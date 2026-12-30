@@ -1,6 +1,8 @@
-//! TCX and socket hooks are owned by the daemon through link fds.
+//! Publish a complete routing snapshot before enabling TCX ingress.
 use crate::{
-    route::Routing,
+    endpoint::words,
+    route::{prefix, Database, Routing, Snapshot},
+    rules,
     xdp::{rc, Object},
 };
 use anyhow::{ensure, Context, Result};
@@ -12,28 +14,51 @@ use std::{
     ptr,
 };
 const ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fast.bpf.o"));
+
+struct Map<const K: usize, const V: usize>(i32);
+impl<const K: usize, const V: usize> Map<K, V> {
+    fn open(o: &Object, n: &CStr) -> Result<Self> {
+        let m = o.map(n)?;
+        ensure!(
+            unsafe {
+                b::bpf_map__key_size(m) as usize == 4 * K
+                    && b::bpf_map__value_size(m) as usize == 4 * V
+            },
+            "map ABI {n:?}"
+        );
+        Ok(Self(rc(unsafe { b::bpf_map__fd(m) })?))
+    }
+    fn put(&self, k: [u32; K], v: [u32; V]) -> Result<()> {
+        rc(unsafe { b::bpf_map_update_elem(self.0, k.as_ptr().cast(), v.as_ptr().cast(), 0) })?;
+        Ok(())
+    }
+    fn remove(&self, k: [u32; K]) -> Result<()> {
+        rc(unsafe { b::bpf_map_delete_elem(self.0, k.as_ptr().cast()) })?;
+        Ok(())
+    }
+}
+#[derive(Default)]
+struct Bank {
+    prefixes: Vec<[u32; 6]>,
+    services: Vec<[u32; 3]>,
+}
 pub struct Fast {
     _links: Vec<OwnedFd>,
     obj: Object,
-}
-fn put(fd: i32, k: u32, v: [u32; 4]) -> Result<()> {
-    rc(unsafe { b::bpf_map_update_elem(fd, (&k as *const u32).cast(), v.as_ptr().cast(), 0) })?;
-    Ok(())
-}
-fn timeout(name: &str) -> Result<u32> {
-    let value = fs::read_to_string(format!("/proc/sys/net/netfilter/nf_conntrack_{name}"))?;
-    value
-        .trim()
-        .parse::<u32>()?
-        .checked_mul(1000)
-        .context("conntrack timeout out of range")
+    banks: [Bank; 2],
+    current: u32,
+    config: [u32; 22],
+    pub retry_links: bool,
+    tc: i32,
+    local: Option<i32>,
+    devices: std::collections::BTreeMap<u32, Vec<OwnedFd>>,
 }
 impl Fast {
-    pub fn open(r: &Routing) -> Result<Option<Self>> {
-        let comm = r.local_output && !r.exclude_processes.is_empty();
-        if !r.fast_path && !comm {
-            return Ok(None);
-        }
+    pub fn open(r: &Routing, s: &Snapshot, geo: &Database) -> Result<Self> {
+        Self::attach(r, s, geo, false)
+    }
+    fn attach(r: &Routing, s: &Snapshot, geo: &Database, guard: bool) -> Result<Self> {
+        let comm = !guard && r.local_output && r.all_rules().any(|rule| rule.process.is_some());
         let raw =
             unsafe { b::bpf_object__open_mem(ELF.as_ptr().cast(), ELF.len() as _, ptr::null()) };
         rc(unsafe { b::libbpf_get_error(raw.cast()) } as i32)?;
@@ -45,94 +70,423 @@ impl Fast {
             rc(unsafe { b::bpf_program__set_autoload(p, on) })?;
             Ok(p)
         };
-        let tc = prog(c"rr_forward", r.fast_path)?;
-        let socket = prog(c"exclude_comm", comm)?;
-        obj.resize(c"rr_comm", u32::try_from(r.exclude_processes.len())?.max(1))?;
+        let mut tc = prog(c"rr_forward", !guard)?;
+        let early = prog(c"rr_boot", guard)?;
+        if guard {
+            tc = early;
+        }
+        let socket = prog(c"remember_comm", comm)?;
+        let host = r.local_output || r.firewall.is_some();
+        let mut local = prog(c"rr_local", !guard && host)?;
+        let early_out = prog(c"rr_boot_out", guard)?;
+        if guard {
+            local = early_out;
+        }
+        let fw = &r.conntrack;
+        obj.resize(c"rr_comm", r.all_rules().count().max(1) as u32)?;
+        obj.resize(c"rr_cgroup", 2 * r.all_rules().count().max(1) as u32)?;
+        obj.resize(c"rr_cookies", fw.sessions)?;
+        obj.resize(c"rr_host", fw.sessions)?;
+        if !guard {
+            for n in [c"rr_ct", c"rr_reverse"] {
+                obj.resize(n, fw.sessions)?;
+            }
+            obj.resize(c"rr_frag", fw.fragments)?;
+            obj.resize(c"rr_routes", fw.prefixes * 2)?;
+        }
         rc(unsafe { b::bpf_object__load(raw) }).context("load routing BPF")?;
-        let (tcp, udp) = if r.fast_path {
-            (
-                timeout("tcp_timeout_established")?,
-                timeout("udp_timeout_stream")?,
-            )
-        } else {
-            (0, 0)
-        };
-        put(
-            obj.fd(c"rr_cfg", 16)?,
-            0,
-            [r.index(&r.lan)?, r.mark_shift, tcp, udp],
-        )?;
-        let mut links = Vec::new();
+        let mut links = vec![];
         let mut link = |p, dev, kind| -> Result<()> {
-            let fd =
-                rc(unsafe { b::bpf_link_create(b::bpf_program__fd(p), dev, kind, ptr::null()) })?;
+            let mut opts: b::bpf_link_create_opts = unsafe { std::mem::zeroed() };
+            opts.sz = size_of::<b::bpf_link_create_opts>() as _;
+            if !guard && kind == b::BPF_TCX_INGRESS {
+                opts.flags = b::BPF_F_BEFORE;
+            }
+            let fd = rc(unsafe { b::bpf_link_create(b::bpf_program__fd(p), dev, kind, &opts) })?;
             links.push(unsafe { OwnedFd::from_raw_fd(fd) });
             Ok(())
         };
-        if comm {
-            let map = obj.map(c"rr_comm")?;
-            ensure!(
-                unsafe { b::bpf_map__key_size(map) == 16 && b::bpf_map__value_size(map) == 4 },
-                "comm ABI"
-            );
-            let fd = rc(unsafe { b::bpf_map__fd(map) })?;
-            for name in &r.exclude_processes {
+        let names = Map::open(&obj, c"rr_comm")?;
+        let filters = Map::open(&obj, c"rr_filters")?;
+        let wan = r.wan_out().id;
+        let mut count = 0;
+        let mut procs = std::collections::BTreeMap::new();
+        for rule in r.all_rules() {
+            let action = if (count as usize) < r.acl().len() {
+                if rule.output == "allow" {
+                    1
+                } else {
+                    2
+                }
+            } else {
+                match rule.output.as_str() {
+                    "block" => 63,
+                    "direct" => 64,
+                    name => r.outputs[name].id,
+                }
+            };
+            let mut row = rule.encode(action)?;
+            if rule.interface.is_some() {
+                row[31] = count + 1;
+            }
+            if let Some(name) = &rule.process {
+                let next = procs.len() as u32 + 1;
+                row[32] = *procs.entry(name).or_insert(next);
                 let mut key = [0u8; 16];
                 key[..name.len()].copy_from_slice(name.as_bytes());
-                rc(unsafe {
-                    b::bpf_map_update_elem(fd, key.as_ptr().cast(), (&1u32 as *const u32).cast(), 0)
-                })?;
+                names.put(
+                    std::array::from_fn::<u32, 4, _>(|i| {
+                        u32::from_ne_bytes(key[i * 4..i * 4 + 4].try_into().unwrap())
+                    }),
+                    [row[32]],
+                )?;
             }
+            if let Some(name) = &rule.service {
+                row[33] = r
+                    .all_rules()
+                    .position(|x| x.service.as_ref() == Some(name))
+                    .unwrap() as u32
+                    + 1;
+            }
+            if let Some(set) = &rule.geoip {
+                row[34] = geo
+                    .keys()
+                    .position(|x| x == set)
+                    .context("unknown geo group")? as u32
+                    + 1;
+            }
+            filters.put([count], row)?;
+            count += 1;
+        }
+        let transitions = Map::open(&obj, c"rr_tcp")?;
+        for k in 0..384 {
+            transitions.put(
+                [k],
+                [rules::transition(
+                    k / 64,
+                    k & 32 != 0,
+                    k & 2 != 0,
+                    k & 16 != 0,
+                    k & 1 != 0,
+                    k & 4 != 0,
+                )],
+            )?;
+        }
+        for k in 0..16 {
+            Map::open(&obj, c"rr_permit")?.put(
+                [k],
+                [rules::permit(k & 8 != 0, k & 4 != 0, k & 2 != 0, k & 1 != 0) as u32],
+            )?;
+        }
+        for i in 0..32 {
+            let live =
+                rules::reply_live(i & 1 != 0, i & 2 != 0, i & 4 != 0, i & 8 != 0, i & 16 != 0);
+            Map::open(&obj, c"rr_live")?.put([i], [live as u32])?;
+        }
+        for i in 0..8 {
+            let strict = r.firewall.as_ref().is_some_and(|f| f.strict);
+            let echo = rules::echo_valid(strict, i & 1 != 0, i & 2 != 0, i & 4 != 0);
+            Map::open(&obj, c"rr_echo")?.put([i], [echo as u32])?;
+        }
+        for i in 0..4 {
+            let t = rules::stream_timeout(
+                i & 1 != 0,
+                i & 2 != 0,
+                fw.udp_seconds,
+                fw.udp_stream_seconds,
+            );
+            Map::open(&obj, c"rr_udp")?.put([i], [t])?;
+            let ok = rules::rpf(r.rpf(), i & 1 != 0, i & 2 != 0);
+            Map::open(&obj, c"rr_rpf")?.put([i], [ok as u32])?;
+        }
+        let config = [
+            0,
+            wan,
+            r.outputs.get(&r.default_output).map_or(64, |out| out.id),
+            r.acl().len() as u32,
+            count,
+            u32::from(r.firewall.as_ref().is_none_or(|f| f.default == "allow")),
+            fw.handshake_seconds,
+            fw.established_seconds,
+            fw.closing_seconds,
+            fw.udp_seconds,
+            fw.other_seconds,
+            fw.fragment_seconds,
+            fw.nat_port_min.into(),
+            fw.nat_port_max.into(),
+            fw.nat_attempts,
+            fw.udp_stream_after_seconds,
+            fw.icmp_seconds,
+            fw.icmpv6_seconds,
+            u32::from(r.firewall.as_ref().is_some_and(|f| f.strict)),
+            u32::from(r.relay_io.enabled),
+            u32::from(r.local_output),
+            0,
+        ];
+        let mut this = Self {
+            _links: vec![],
+            retry_links: false,
+            tc: if guard {
+                -1
+            } else {
+                unsafe { b::bpf_program__fd(tc) }
+            },
+            local: if host && !guard {
+                Some(unsafe { b::bpf_program__fd(local) })
+            } else {
+                None
+            },
+            devices: Default::default(),
+            obj,
+            banks: Default::default(),
+            current: 1,
+            config,
+        };
+        this.refresh(r, s, geo)?;
+
+        if comm {
             let root = fs::File::open("/sys/fs/cgroup")?;
             link(socket, root.as_raw_fd(), b::BPF_CGROUP_INET_SOCK_CREATE)
                 .context("attach socket hook")?;
         }
-        if r.fast_path {
-            for (name, table, id) in std::iter::once((&r.lan, 0, 0))
-                .chain(r.outputs.values().map(|o| (&o.interface, o.table, o.id)))
-            {
-                let read = |field: &str| -> Result<u32> {
-                    Ok(
-                        fs::read_to_string(format!("/sys/class/net/{name}/{field}"))?
-                            .trim()
-                            .parse()?,
-                    )
-                };
-                let ty = read("type")?;
-                if !matches!(ty, 1 | 65534) {
-                    eprintln!("normal stack only for {name}");
+        if guard {
+            let dev = s.ports[&wan][0];
+            Map::open(&this.obj, c"rr_in")?.put([dev], [wan])?;
+            link(tc, dev as i32, b::BPF_TCX_INGRESS)?;
+            link(local, dev as i32, b::BPF_TCX_EGRESS)?;
+        }
+        this._links = links;
+        Ok(this)
+    }
+    pub fn refresh(&mut self, r: &Routing, s: &Snapshot, geo: &Database) -> Result<()> {
+        let next = 1 - self.current;
+        let bank = &mut self.banks[next as usize];
+        let routes = Map::<6, 6>::open(&self.obj, c"rr_routes")?;
+        let groups = Map::<3, 1>::open(&self.obj, c"rr_cgroup")?;
+        for k in bank.prefixes.drain(..) {
+            routes.remove(k)?;
+        }
+        for k in bank.services.drain(..) {
+            groups.remove(k)?;
+        }
+        for (id, v) in &s.ports {
+            Map::open(&self.obj, c"rr_ports")?.put([next * 64 + id], *v)?;
+        }
+        for id in 0..=62 {
+            if !s.ports.contains_key(&id) {
+                Map::open(&self.obj, c"rr_ports")?.put([next * 64 + id], [0; 16])?;
+            }
+        }
+        let iface = Map::open(&self.obj, c"rr_iface")?;
+        for (k, rule) in r.all_rules().enumerate() {
+            if let Some(name) = &rule.interface {
+                let index = s.devices.get(name).map_or(0, |id| s.ports[id][0]);
+                iface.put([next * 512 + k as u32], [index])?;
+            }
+        }
+        let mut entries = std::collections::BTreeMap::new();
+        for (index, layer) in s.layers.iter().enumerate() {
+            let i = index as u32;
+            Map::open(&self.obj, c"rr_tables")?.put([next * 16 + i], layer.selector)?;
+            for (&(ip, bits), &(kind, id, gw)) in &layer.routes {
+                let [a, b, c, d] = gw.map(words).unwrap_or_default();
+                entries.insert((2048 + i, ip, bits), [kind, id, a, b, c, d]);
+            }
+        }
+        self.config[21] = s.layers.len() as u32;
+        for (&(ip, bits), &(kind, id, gw)) in &s.paths {
+            let [a, b, c, d] = gw.map(words).unwrap_or_default();
+            entries.insert((0, ip, bits), [kind, id, a, b, c, d]);
+        }
+        for &(id, ip) in &s.proxies {
+            entries.insert(
+                (1024 + id, ip, if ip.is_ipv4() { 32 } else { 128 }),
+                [1, 0, 0, 0, 0, 0],
+            );
+        }
+        for (index, set) in geo.values().enumerate() {
+            let class = index as u32 + 1;
+            let it = set.v4.iter().chain(&set.v6);
+            for dest in it {
+                let (ip, bits) = prefix(dest)?;
+                entries.insert((class, ip, bits), [1, 0, 0, 0, 0, 0]);
+            }
+        }
+        ensure!(
+            entries.len() <= r.conntrack.prefixes as usize,
+            "prefix limit exceeded"
+        );
+        for ((class, ip, bits), v) in entries {
+            let [a, b, c, d] = words(ip);
+            let k = [
+                32 + bits as u32,
+                next * 1048576 + class * 256 + if ip.is_ipv4() { 4 } else { 6 },
+                a,
+                b,
+                c,
+                d,
+            ];
+            routes.put(k, v)?;
+            bank.prefixes.push(k);
+        }
+        for (name, cg) in &s.services {
+            let k = [next, *cg as u32, (*cg >> 32) as u32];
+            groups.put(
+                k,
+                [r.all_rules()
+                    .position(|x| x.service.as_ref() == Some(name))
+                    .unwrap() as u32
+                    + 1],
+            )?;
+            bank.services.push(k);
+        }
+        let inputs = Map::open(&self.obj, c"rr_in")?;
+        let stale: Vec<_> = self
+            .devices
+            .keys()
+            .copied()
+            .filter(|dev| !s.ports.values().any(|port| port[0] == *dev))
+            .collect();
+        for dev in stale {
+            self.devices.remove(&dev);
+            inputs.remove([dev])?;
+        }
+        self.config[0] = next;
+        Map::open(&self.obj, c"rr_cfg")?.put([0], self.config)?;
+        self.current = next;
+        self.retry_links = false;
+        if self.tc >= 0 {
+            for (&id, port) in s.ports.iter().rev() {
+                let dev = port[0];
+                inputs.put([dev], [id])?;
+                if self.devices.contains_key(&dev) {
                     continue;
                 }
-                let i = r.index(name)?;
-                let data = [i, u32::from(ty == 65534), read("mtu")?, table];
-                if id != 0 {
-                    put(obj.fd(c"rr_out", 16)?, id, data)?;
+                let mut links = Vec::new();
+                let mut attach = |program, kind| -> Result<()> {
+                    let mut opts: b::bpf_link_create_opts = unsafe { std::mem::zeroed() };
+                    opts.sz = size_of::<b::bpf_link_create_opts>() as _;
+                    if kind == b::BPF_TCX_INGRESS {
+                        opts.flags = b::BPF_F_BEFORE;
+                    }
+                    let fd = rc(unsafe { b::bpf_link_create(program, dev as i32, kind, &opts) })
+                        .with_context(|| format!("attach TCX to ifindex {dev}"))?;
+                    links.push(unsafe { OwnedFd::from_raw_fd(fd) });
+                    Ok(())
+                };
+                let result = attach(self.tc, b::BPF_TCX_INGRESS).and_then(|()| {
+                    if let Some(fd) = self.local {
+                        attach(fd, b::BPF_TCX_EGRESS)?;
+                    }
+                    Ok(())
+                });
+                if let Err(e) = result {
+                    let optional = id != 0 && !r.outputs.values().any(|out| out.id == id);
+                    if optional
+                        && e.downcast_ref::<std::io::Error>()
+                            .and_then(|e| e.raw_os_error())
+                            == Some(libc::ENODEV)
+                    {
+                        // A dynamic port may vanish between RTM_GETLINK and TCX attach.
+                        inputs.remove([dev])?;
+                        self.retry_links = true;
+                        continue;
+                    }
+                    return Err(e);
                 }
-                put(obj.fd(c"rr_in", 16)?, i, data)?;
-                link(tc, i as i32, b::BPF_TCX_INGRESS)
-                    .with_context(|| format!("TCX ingress {name}"))?;
+                self.devices.insert(dev, links);
+                eprintln!("TCX attached ifindex={dev} port={id}");
             }
         }
-        Ok(Some(Self { obj, _links: links }))
-    }
-    pub fn stats(&self) -> Result<()> {
-        let mut values = vec![[0u64; 4]; rc(unsafe { b::libbpf_num_possible_cpus() })? as usize];
-        rc(unsafe {
-            b::bpf_map_lookup_elem(
-                self.obj.fd(c"rr_stats", 32)?,
-                (&0u32 as *const u32).cast(),
-                values.as_mut_ptr().cast(),
-            )
-        })?;
-        let mut sums = [0u64; 4];
-        for row in values {
-            for (i, n) in row.into_iter().enumerate() {
-                sums[i] = sums[i].wrapping_add(n);
-            }
-        }
-        let [hits, nat, slow, errors] = sums;
-        eprintln!("TCX hits={hits} nat={nat} slow={slow} errors={errors}");
-        ensure!(errors == 0, "TCX packet modification failed");
         Ok(())
     }
+    pub fn stats(&self) -> Result<()> {
+        let mut rows = vec![[0u64; 8]; rc(unsafe { b::libbpf_num_possible_cpus() })? as usize];
+        rc(unsafe {
+            b::bpf_map_lookup_elem(
+                self.obj.fd(c"rr_stats", 64)?,
+                (&0u32 as *const u32).cast(),
+                rows.as_mut_ptr().cast(),
+            )
+        })?;
+        let mut total = [0u64; 8];
+        for row in rows {
+            for (i, n) in row.into_iter().enumerate() {
+                total[i] = total[i].wrapping_add(n);
+            }
+        }
+        let [tx, nat, deny, invalid, miss, mtu, error, related] = total;
+        eprintln!("TCX tx={tx} nat={nat} deny={deny} invalid={invalid} miss={miss} mtu={mtu} error={error} related={related}");
+        Ok(())
+    }
+}
+
+// Pins live independently of the routing daemon and its GeoIP/TUN dependencies.
+fn pins(iface: &str) -> Result<[String; 2]> {
+    ensure!(crate::route::iface(iface), "invalid WAN name");
+    use std::fmt::Write;
+    let mut base = String::from("/sys/fs/bpf/router-route-");
+    for byte in iface.bytes() {
+        write!(base, "{byte:02x}")?;
+    }
+    Ok([format!("{base}-in"), format!("{base}-out")])
+}
+pub fn unguard(iface: &str) -> Result<()> {
+    for path in pins(iface)?.iter().rev() {
+        if std::path::Path::new(path).try_exists()? {
+            let name = std::ffi::CString::new(path.as_str())?;
+            let fd = unsafe { OwnedFd::from_raw_fd(rc(b::bpf_obj_get(name.as_ptr()))?) };
+            let result = unsafe { b::bpf_link_detach(fd.as_raw_fd()) };
+            if !matches!(-result, libc::ENOLINK | libc::ENOENT | libc::ENODEV) {
+                rc(result)?;
+            }
+            fs::remove_file(path)?;
+        }
+    }
+    Ok(())
+}
+pub fn guard(iface: &str, r: &Routing) -> Result<()> {
+    ensure!(r.enabled && r.wan == iface, "guard must match managed WAN");
+    let paths = pins(iface)?;
+    for path in &paths {
+        ensure!(
+            !std::path::Path::new(path).try_exists()?,
+            "guard already pinned"
+        );
+    }
+    let mut early = r.clone();
+    early.rules.clear();
+    early.local_output = false;
+    let firewall = early
+        .firewall
+        .as_mut()
+        .context("an explicit firewall is required for the early guard")?;
+    ensure!(
+        firewall.rules.iter().any(|a| a.early),
+        "no early rules configured"
+    );
+    firewall.rules.retain(|a| a.early);
+    let mut s = Snapshot::default();
+    let mut link = [0; 16];
+    link[0] = r.index(iface)?;
+    link[1] = match fs::read_to_string(format!("/sys/class/net/{iface}/type"))?.trim() {
+        "1" => 0,
+        "65534" => 1,
+        _ => anyhow::bail!("unsupported WAN link type"),
+    };
+    s.devices.insert(iface.to_string(), r.wan_out().id);
+    s.ports.insert(r.wan_out().id, link);
+    let boot = Fast::attach(&early, &s, &Database::default(), true)?;
+    ensure!(boot._links.len() == 2, "expected guard links");
+    for (pos, (fd, path)) in boot._links.iter().zip(paths.iter()).enumerate() {
+        let c = std::ffi::CString::new(path.as_str())?;
+        if let Err(e) = rc(unsafe { b::bpf_obj_pin(fd.as_raw_fd(), c.as_ptr()) }) {
+            if pos == 1 {
+                fs::remove_file(&paths[0])?;
+            }
+            return Err(e.context("pin guard on bpffs"));
+        }
+    }
+    println!("WAN guard attached on {iface}");
+    Ok(())
 }

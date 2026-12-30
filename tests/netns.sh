@@ -15,8 +15,7 @@ ip link add rf-a type veth peer name rf-b
 ip link set rf-a up
 ip link set rf-b up
 ip addr add 192.0.2.2/24 dev rf-a
-clang -O2 -g -target bpfel -I/usr/include/$(gcc -print-multiarch) -c tests/tcx.bpf.c -o /run/tcx.o
-gcc -Wall -Werror tests/tcx.c -lbpf -o /run/tcx
+rustc --edition 2021 tests/support/tcx.rs -o /run/tcx
 sed -e '/^\[irq\]/,/^\[flow\]/s/^enabled = true/enabled = false/' \
     -e 's/^interfaces = .*/interfaces = ["rf-a"]/' \
     -e 's/^interval_ms = .*/interval_ms = 100/' \
@@ -37,7 +36,7 @@ grep -q READY /run/log
 grep -Eq '^[0,]+$' "$rps"
 if "$bin" probe /run/test.toml >/run/second 2>&1; then exit 1; fi
 grep 'XDP occupied' /run/second
-/run/tcx 'python3 tests/udp.py'
+/run/tcx "${ROUTER_BPF_DIR:-target/ebpf}/observe.o"
 sleep .4
 grep -Eq 'kept: 1023,' /run/log
 kill -KILL "$pid"
