@@ -201,14 +201,13 @@ impl Routing {
             .find(|o| o.interface == self.wan)
             .unwrap()
     }
-    fn database(&self) -> Result<Database> {
-        let groups = self.categories();
+    fn decode(&self, bytes: &[u8]) -> Result<Database> {
         let mut db = Database::new();
-        if !groups.is_empty() {
-            let bytes = fs::read(&self.geoip_file).context("read GeoIPList")?;
-            for k in groups {
-                db.insert(k.clone(), geo::read(&bytes, &[k])?);
-            }
+        let mut remaining = self.conntrack.prefixes as usize;
+        for k in self.categories() {
+            let n = geo::read(bytes, std::slice::from_ref(&k), remaining)?;
+            remaining -= n.v4.len() + n.v6.len();
+            db.insert(k, n);
         }
         Ok(db)
     }
@@ -259,110 +258,9 @@ pub fn service_ids(r: &Routing) -> Result<Vec<(String, u64)>> {
     }
     Ok(out)
 }
-pub fn fetch(r: &Routing) -> Result<()> {
-    ensure!(
-        r.timeout_seconds > 0 && r.max_bytes > 0,
-        "missing download limits"
-    );
-    let lock = fs::File::open(
-        Path::new(&r.geoip_file)
-            .parent()
-            .context("database directory")?,
-    )?;
-    ensure!(
-        unsafe {
-            libc::flock(
-                std::os::fd::AsRawFd::as_raw_fd(&lock),
-                libc::LOCK_EX | libc::LOCK_NB,
-            )
-        } == 0,
-        "GeoIP update already in progress"
-    );
-    let dest = Path::new(&r.geoip_file);
-    let temp = dest.with_extension("next");
-    let checksum = dest.with_extension("sum.next");
-    let download = |url: &str, target: &Path, limit: u64| -> Result<()> {
-        ensure!(url.starts_with("https://"), "GeoIP needs HTTPS");
-        let args = [
-            "-q",
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--location",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--max-time",
-            &r.timeout_seconds.to_string(),
-            "--max-filesize",
-            &limit.to_string(),
-            "--output",
-            target.to_str().context("GeoIP path")?,
-            "--",
-            url,
-        ];
-        call("curl", &args, None)?;
-        ensure!(target.metadata()?.len() <= limit, "oversized GeoIP");
-        Ok(())
-    };
-    ensure!(
-        temp != dest && checksum != dest,
-        "invalid database extension"
-    );
-    let result = (|| {
-        download(&r.url, &temp, r.max_bytes)?;
-        download(&r.checksum_url, &checksum, 4096)?;
-        let sum = fs::read_to_string(&checksum)?;
-        let expect = sum.split_whitespace().next().context("empty checksum")?;
-        let hash = call("sha256sum", &["--", temp.to_str().unwrap()], None)?;
-        ensure!(
-            expect.len() == 64 && hash[..64].eq_ignore_ascii_case(expect),
-            "SHA256 mismatch"
-        );
-        let n = geo::read(
-            &fs::read(&temp)?,
-            &r.categories().into_iter().collect::<Vec<_>>(),
-        )?;
-        ensure!(
-            !n.v4.is_empty() || !n.v6.is_empty(),
-            "GeoIP returned no prefixes"
-        );
-        fs::File::open(&temp)?.sync_all()?;
-        fs::rename(&temp, dest)?;
-        eprintln!("GeoIP updated: {} IPv4, {} IPv6", n.v4.len(), n.v6.len());
-        Ok(())
-    })();
-    let _ = fs::remove_file(temp);
-    let _ = fs::remove_file(checksum);
-    result
-}
-fn updates(r: &Routing) {
-    if !r.update || r.categories().is_empty() {
-        return;
-    }
-    let r = r.clone();
-    std::thread::spawn(move || loop {
-        let age = fs::metadata(&r.geoip_file)
-            .and_then(|a| a.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(r.interval_seconds);
-        let wait = if age < r.interval_seconds {
-            r.interval_seconds - age
-        } else {
-            match fetch(&r) {
-                Ok(()) => r.interval_seconds,
-                Err(e) => {
-                    eprintln!("GeoIP retained: {e:#}");
-                    r.retry_seconds
-                }
-            }
-        };
-        std::thread::sleep(std::time::Duration::from_secs(wait))
-    });
-}
+mod updates;
+pub use updates::fetch;
+
 #[derive(Deserialize, Clone, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Firewall {
@@ -718,11 +616,8 @@ fn snapshot(r: &Routing, previous: Option<&Snapshot>) -> Result<Snapshot> {
         port[2] = u32::try_from(dev["mtu"].as_u64().context("missing MTU")?)?;
         if let Some(out) = r.outputs.values().find(|o| o.id == id) {
             port[8] = u32::from(out.masquerade4) + 2 * u32::from(out.masquerade6);
-            ensure!(!out.masquerade4 || port[3] != 0, "no IPv4 on {name}");
-            ensure!(
-                !out.masquerade6 || port[4..8] != [0; 4],
-                "no IPv6 on {name}"
-            );
+            // Keep the requested NAT flags while DHCP/SLAAC is pending.
+            // The data plane rejects that family until an address exists.
             if !out.gateway4.is_empty() {
                 port[9] = crate::endpoint::words(out.gateway4.parse()?)[0];
             }
@@ -732,9 +627,19 @@ fn snapshot(r: &Routing, previous: Option<&Snapshot>) -> Result<Snapshot> {
         }
         port[8] |= 4 * u32::from(source_nat(&r.masquerade4_from, name))
             + 8 * u32::from(source_nat(&r.masquerade6_from, name));
+        // Stay attached across administrative down/up, including on the WAN.
+        // Leave the low four bits to address translation.
+        if !dev["flags"]
+            .as_array()
+            .is_some_and(|flags| flags.iter().any(|f| f == "UP"))
+        {
+            port[8] |= 16;
+        }
         s.ports.insert(id, port);
     }
-    ensure!(s.ports.len() == ids.len(), "missing routing port");
+    // Reserve configured IDs while allocating dynamic ports, but publish
+    // only real ifindices. An absent egress has a zeroed slot in rr_ports.
+    ids.retain(|_, id| s.ports.contains_key(id));
     for fam in ["-4", "-6"] {
         if r.relay_io.enabled {
             let neighbors = ip(&format!("-j {fam} neigh show proxy"))?;
@@ -755,7 +660,8 @@ fn snapshot(r: &Routing, previous: Option<&Snapshot>) -> Result<Snapshot> {
 }
 pub fn plan(r: &Routing) -> Result<String> {
     let snap = snapshot(r, None)?;
-    let db = r.database()?;
+    let db = updates::load(r)?.db;
+    fast::capacity(&snap, &db, r.conntrack.prefixes)?;
     Ok(format!(
         "TCX ports={} routes={} GeoIP={} ACL={} sessions={}\n",
         snap.ports.len(),
@@ -768,11 +674,10 @@ pub fn plan(r: &Routing) -> Result<String> {
 pub struct Runtime {
     fast: fast::Fast,
     snapshot: Snapshot,
-    geo: Database,
-    mtime: Option<std::time::SystemTime>,
+    geo: updates::State,
 }
 impl Runtime {
-    pub fn start(r: &Routing) -> Result<Self> {
+    pub fn start(r: &Routing, interval: std::time::Duration) -> Result<Self> {
         // Optional administrator settings for other host services. TCX is independent.
         for (key, manage) in [
             ("ipv4/ip_forward", r.forward_ipv4),
@@ -786,45 +691,31 @@ impl Runtime {
         if r.update && !r.categories().is_empty() && !Path::new(&r.geoip_file).try_exists()? {
             fetch(r)?;
         }
-        let mtime = fs::metadata(&r.geoip_file).and_then(|f| f.modified()).ok();
-        let geo = r.database()?;
+        let geo = updates::State::new(r)?;
         let snapshot = snapshot(r, None)?;
-        let fast = fast::Fast::open(r, &snapshot, &geo)?;
-        crate::relay_io::start(r, &snapshot)?;
-        updates(r);
+        let fast = fast::Fast::open(r, &snapshot, geo.database())?;
+        crate::relay_io::start(r, interval)?;
         Ok(Self {
             fast,
             snapshot,
             geo,
-            mtime,
         })
     }
     pub fn poll(&mut self, r: &Routing, report: bool) -> Result<()> {
         let now = snapshot(r, Some(&self.snapshot))?;
-        for (name, id) in
-            std::iter::once((&r.lan, 0)).chain(r.outputs.values().map(|o| (&o.interface, o.id)))
-        {
-            ensure!(
-                self.snapshot.ports[&id][0] == now.ports[&id][0],
-                "configured link {name} replaced, reinitializing"
-            );
-        }
-        let modified = fs::metadata(&r.geoip_file).and_then(|f| f.modified()).ok();
-        if self.snapshot != now || modified != self.mtime || self.fast.retry_links {
-            let new = if modified != self.mtime {
-                Some(r.database()?)
+        let observed_base = fast::routing_prefixes(&now);
+        // Keep link management independent of a rejected GeoIP candidate.
+        if self.snapshot != now || self.fast.retry_links {
+            if let Err(e) = fast::capacity(&now, self.geo.database(), r.conntrack.prefixes) {
+                eprintln!("Routing snapshot retained: {e:#}");
             } else {
-                None
-            };
-            self.fast
-                .refresh(r, &now, new.as_ref().unwrap_or(&self.geo))?;
-            if let Some(db) = new {
-                self.geo = db;
+                self.fast.refresh(r, &now, self.geo.database())?;
+                self.snapshot = now;
+                eprintln!("Routing snapshot refreshed");
             }
-            self.snapshot = now;
-            self.mtime = modified;
-            eprintln!("Routing snapshot refreshed");
         }
+        self.geo
+            .poll(r, &self.snapshot, &mut self.fast, observed_base);
         if report {
             self.fast.stats()?;
         }

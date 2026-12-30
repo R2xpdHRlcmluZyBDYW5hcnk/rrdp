@@ -163,7 +163,7 @@ record!(Fragment {
 record!(HostFlow {
     expires: u64,
     out: u32,
-    pad: u32
+    index: u32
 });
 record!(Packet {
     key: Tuple,
@@ -537,13 +537,17 @@ unsafe fn choose(p: &Packet) -> u32 {
     let action = if a == 0 { p.cfg.fallback } else { a as u32 };
     // 64 means direct. Local sockets preserve the output chosen for
     // their namespace, socket mark and optional SO_BINDTODEVICE.
-    decision::output(
+    let selected = decision::output(
         action,
         p.local != 0,
         p.input,
         matches!(p.path.kind, 1 | 3),
         p.path.id,
-    )
+    );
+    let Some(out) = port(p, selected).as_ref() else {
+        return 65;
+    };
+    decision::egress(selected, out.index, out.masq & 16 != 0)
 }
 #[inline(always)]
 unsafe fn allowed(p: &Packet) -> bool {
@@ -902,8 +906,18 @@ unsafe fn is_ip(s: *mut Skb) -> bool {
 unsafe fn host_flow(p: &Packet, boot: bool) -> u32 {
     let f = rr_host.get(&p.key);
     if !f.is_null() && (*f).expires > p.now {
-        (*f).expires = expiry(p, 3);
-        return (*f).out;
+        let id = (*f).out;
+        let Some(dev) = port(p, id).as_ref() else {
+            return 65;
+        };
+        if dev.index == (*f).index {
+            (*f).expires = expiry(p, 3);
+            return decision::egress(id, dev.index, dev.masq & 16 != 0);
+        }
+        // Never give an old redirected TCP flow the direct path on replacement.
+        if p.key.proto == 6 && p.flags != 2 {
+            return 65;
+        }
     }
     if p.key.proto == 6 && p.flags != 2 {
         return p.input;
@@ -914,12 +928,15 @@ unsafe fn host_flow(p: &Packet, boot: bool) -> u32 {
         choose(p)
     };
     if id <= 62 {
+        let Some(dev) = port(p, id).as_ref() else {
+            return 65;
+        };
         rr_host.put(
             &p.key,
             &HostFlow {
                 expires: expiry(p, 3),
                 out: id,
-                pad: 0,
+                index: dev.index,
             },
             0,
         );
@@ -985,7 +1002,7 @@ unsafe extern "C" fn host_ok(p: *const Packet) -> i32 {
     let Some(p) = p.as_ref() else { return 0 };
     if p.icmp_error == 0 && p.echo != 1 && p.later == 0 {
         let f = rr_host.get(&flip(p.key));
-        if !f.is_null() && (*f).out == p.input && (*f).expires > p.now {
+        if !f.is_null() && (*f).out == p.input && (*f).index == p.ifindex && (*f).expires > p.now {
             (*f).expires = expiry(p, 3);
             return 1;
         }
@@ -1262,7 +1279,7 @@ unsafe extern "C" fn related(s: *mut Skb, p: *mut Packet) -> i32 {
         if p.host_input != 0 {
             w.zone = 0;
             if let Some(f) = rr_host.get(&w).as_ref() {
-                if f.out == p.input && f.expires > p.now {
+                if f.out == p.input && f.index == p.ifindex && f.expires > p.now {
                     return 2;
                 }
             }
@@ -1516,6 +1533,9 @@ pub unsafe extern "C" fn rr_forward(s: *mut Skb) -> i32 {
     let Some(out) = port(p, id).as_ref() else {
         return drop_count(&mut stats.error);
     };
+    if decision::egress(id, out.index, out.masq & 16 != 0) > 62 {
+        return drop_count(&mut stats.miss);
+    }
     let dst = if p.reply != 0 { p.flow.xip } else { p.key.dst };
     let mut nh = if p.key.af == 4 { v4(out.gw4) } else { out.gw6 };
     if same(nh, [0; 4]) {
@@ -1605,6 +1625,7 @@ unsafe fn valid_interfaces(p: &Packet, key: &Tuple, f: *const Session) -> bool {
     !a.is_null()
         && !b.is_null()
         && decision::identities((*a).index, (*f).origin_index, (*b).index, (*f).exit_index)
+        && ((*f).nat == 0 || same((*f).xip, if key.af == 4 { v4((*b).v4) } else { (*b).v6 }))
 }
 #[inline(always)]
 unsafe fn translation(p: &Packet, out: &Port) -> u32 {

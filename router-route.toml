@@ -31,7 +31,7 @@ idle_ms = 0
 # five_tuple 支持普通 TCP/UDP。endpoints 以两端地址分组，适合分片。
 key = "five_tuple"
 
-# Routing starts only after interfaces, GeoIP data and policies have been checked.
+# Missing interfaces are retried. Traffic bound to an unavailable output is dropped.
 [routing]
 enabled = true
 lan = "eth1"

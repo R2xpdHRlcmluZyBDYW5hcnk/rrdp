@@ -77,7 +77,7 @@ fn parse_prefix(mut buf: &[u8], out: &mut Networks) -> Result<()> {
     }
     out.add(ip.context("empty IP")?, prefix)
 }
-pub fn read(mut buf: &[u8], labels: &[String]) -> Result<Networks> {
+pub fn read(mut buf: &[u8], labels: &[String], limit: usize) -> Result<Networks> {
     let wanted = labels
         .iter()
         .map(|k| k.to_ascii_uppercase())
@@ -109,6 +109,10 @@ pub fn read(mut buf: &[u8], labels: &[String]) -> Result<Networks> {
         while !item.is_empty() {
             if let (18, _, c) = field(&mut item)? {
                 parse_prefix(c, &mut out)?;
+                ensure!(
+                    out.v4.len() + out.v6.len() <= limit,
+                    "GeoIP prefix limit exceeded"
+                );
                 found.insert(name.clone());
             }
         }
@@ -125,11 +129,12 @@ pub fn read(mut buf: &[u8], labels: &[String]) -> Result<Networks> {
 fn protobuf_geoip() {
     let db = b"\x0a\x13\x0a\x07PRIVATE\x12\x08\x0a\x04\x0a\x01\x02\x03\x10\x08";
     let ks = ["geoip:private".to_owned()];
-    let n = read(db, &ks).unwrap();
+    let n = read(db, &ks, 1).unwrap();
+    assert!(read(db, &ks, 0).is_err());
     assert!(n.v4.contains("10.0.0.0/8"));
-    assert!(read(db, &["geoip:xx".to_owned()]).is_err());
+    assert!(read(db, &["geoip:xx".to_owned()], 1).is_err());
     for end in 0..db.len() {
-        assert!(read(&db[..end], &ks).is_err());
+        assert!(read(&db[..end], &ks, 1).is_err());
     }
-    assert!(read(&[255; 12], &ks).is_err());
+    assert!(read(&[255; 12], &ks, 1).is_err());
 }

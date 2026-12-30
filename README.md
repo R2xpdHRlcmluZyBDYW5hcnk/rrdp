@@ -18,7 +18,7 @@ Linux 6.12 及以上的双栈策略路由器，支持 ARM64 和 x86-64-v3 及以
 
 ## 分流配置
 
-安装包提供 [/etc/router-route/config.toml](router-route.toml) 模板。默认 WAN 为 eth0，LAN 为 eth1，地址伪装关闭。具名出口和 LAN 须事先创建。以下示例替换已有的 routing.rules 和 default_output，并在文件末尾增加出口。direct 使用实际路由，block 显式丢弃。onlink 匹配无需网关的非默认直连路由。按需将具体端点规则置于宽泛网段规则前。
+安装包提供 [/etc/router-route/config.toml](router-route.toml) 模板。默认 WAN 为 eth0，LAN 为 eth1，地址伪装关闭。以下示例替换已有的 routing.rules 和 default_output，并在文件末尾增加出口。direct 使用实际路由，block 显式丢弃。onlink 匹配无需网关的非默认直连路由。按需将具体端点规则置于宽泛网段规则前。
 
 ```toml
 default_output = "tunnel"
@@ -56,11 +56,17 @@ masquerade6 = false
 
 接口按实际入口匹配，本机输出按原始出口匹配。启用 local_output 后，本机普通应用无需改代理或网关设置。Linux 完成套接字处理和初始选路，TCX 在受管设备出口对新流匹配相同的路由规则。direct 保留系统已选接口，明确选择其他出口时重定向。未进入设备出口的数据，例如回环、本地投递、无可用初始路由或被主机 OUTPUT 拦截的包，不经过此钩子。已有 TCP 会话不会因为启动服务被重新选路。
 
+LAN 和具名出口可以晚于服务启动。配置的接口缺失或被设置为 down 时保留其编号，命中该出口的流量丢弃，不自动改走 direct。其他接口继续按可用路由工作。地址伪装等待对应地址族获得可用地址。接口恢复或被同名重建后，程序在后续轮询中按当前接口索引自动接管，并重新检查 XDP 和 IRQ。索引或地址变化时原连接可能需要重建。关闭管理口本身仍会中断经该口的管理连接。
+
 auto_interfaces 自动发现本网络命名空间中已启用的以太网接口、三层 TUN 和容器网桥，跳过回环和从属端口。新接口在下一次成功刷新后生效。动态接口按名称匹配，回程按会话的原始接口和 ifindex 校验。容器进程和另一命名空间的服务使用接口、地址、端口和协议匹配。masquerade4_from、masquerade6_from 按入口名或末尾通配符对发往其他以太网接口的包启用地址伪装，默认列表为空。
 
 服务匹配 system.slice 下的单元，进程按新建套接字时的 Linux comm 匹配，mark 按掩码包含判断。协议接受 0 到 255 的十进制字符串及 tcp、udp、icmp、icmpv6、gre、esp、ah、sctp、dccp、udplite。带端口条件仅适用于有端口的协议。端口和 DSCP 没有隐含改道规则。出口 ID 在 1 至 62 之间且互异。可分别设置 masquerade4 和 masquerade6，物理备用出口可指定下一跳。地址转换的端口池应与本机服务及临时端口池分离。
 
-每天按模板从 [MetaCubeX](https://github.com/MetaCubeX/meta-rules-dat/releases/tag/latest) 下载 GeoIPList。可更改 HTTPS 数据与校验文件地址、间隔、大小和重试限制。校验并解析成功后原子替换，失败保留上次可用数据。同源 SHA-256 摘要只检查一致性。离线时预置数据文件并关闭 update，或删除所有 geoip 条件。
+每天按模板从 [MetaCubeX](https://github.com/MetaCubeX/meta-rules-dat/releases/tag/latest) 下载 GeoIPList。可更改 HTTPS 数据与校验文件地址、间隔、大小和重试限制。同源 SHA-256 摘要只检查一致性。首次启用 GeoIP 规则时需要可用数据。离线时预置数据文件并关闭 update，或删除所有 geoip 条件。
+
+运行中自动更新在后台下载，手动执行 fetch 或原子替换本地文件后也会在轮询时重读。程序检查文件大小、所需分组及完整快照容量。GeoIP 与路由、策略和代理邻居共用 `conntrack.prefixes` 预算。新快照写入备用表后才切换生效，保留现有连接跟踪和接口挂载，无需重启。
+
+日志中的 `GeoIP updated` 表示更新成功。下载、校验、容量检查、写盘或发布失败时，守护进程记录 `GeoIP retained`，继续使用旧表。内存保留一份最近可用的文件内容，发现外部替换的文件无效或被删除时尝试恢复磁盘缓存。若恢复失败，重启前需先修复缓存。
 
 ## 路径 MTU 和 TCP MSS
 
@@ -132,12 +138,16 @@ bash build-relays.sh
 for p in components/*; do (cd "$p" && cargo test --locked && bash tools/verify.sh); done
 bin=target/x86_64-unknown-linux-gnu/release/router-route
 sudo env ROUTER_BPF_DIR="$ROUTER_BPF_DIR" bash tests/netns.sh "$bin"
+sudo bash tests/geoip.sh "$bin"
+sudo bash tests/links.sh "$bin"
 sudo env TEST_DB=/var/lib/router-route/geoip.dat \
     RELAY4="$PWD/target/protocols/x86_64-unknown-linux-musl/release/ipv4-relay" \
     RELAY6="$PWD/target/protocols/x86_64-unknown-linux-musl/release/ipv6-relay" \
     bash tests/route.sh "$bin"
 ```
 
+GeoIP 热更新测试使用 OpenSSL 在隔离命名空间内生成临时证书。接口测试只操作该测试创建的虚拟设备。
+
 未设置 ROUTER_BPF_DIR 时 Cargo 自动调用 build-bpf.sh。设置该变量时每次修改 bpf 源码后先重新生成对象。BPF_TOOLCHAIN 可指定带 rust-src 的 nightly 工具链。发布构建在 WSL 中使用 rustc 1.103.0-nightly、bpf-linker 0.13.0 和 bpfel v3，测试计数程序单独编译，不在守护进程中运行。
 
-Verus 直接检查数据平面的默认动作、出口选择、接口身份、CPU 重选条件、MSS 上限、接口上限合并、本机与过境的学习条件、缓存使用范围和过大报文的数值约束，控制平面中生成 TCP、UDP、ICMP、反向校验和准入决策表的函数，以及组件的协议判断和记录长度边界。CPU 桶证明假设单桶加锁，报文证明假设输入元组、方向、单调时钟与表索引正确。Z3 另检查 CPU 和规则优先级模型。证明范围不覆盖内核、硬件、外部组件或整个 eBPF 指令序列。
+Verus 直接检查数据平面的默认动作、不可用出口的拒绝条件、接口身份、CPU 重选条件、MSS 上限、接口上限合并、本机与过境的学习条件、缓存使用范围和过大报文的数值约束，控制平面中生成 TCP、UDP、ICMP、反向校验和准入决策表的函数，以及组件的协议判断和记录长度边界。GeoIP 证明在单写者和表选择器原子更新的前提下检查容量计算和事务模型，验证候选数据无效、超限、写入或切换失败时仍选择原表。CPU 桶证明假设单桶加锁，报文证明假设输入元组、方向、单调时钟与表索引正确。Z3 另检查 CPU 和规则优先级模型。证明范围不覆盖内核、硬件、外部组件或整个 eBPF 指令序列。

@@ -4,6 +4,7 @@ use crate::policy::{Flow, Key, Mode, Set};
 use anyhow::{ensure, Context, Result};
 use libbpf_sys as b;
 use std::{
+    collections::BTreeMap,
     ffi::CStr,
     mem::size_of,
     os::fd::{FromRawFd, OwnedFd},
@@ -91,7 +92,7 @@ pub fn vacant(index: u32, mode: &Mode) -> Result<()> {
 }
 
 pub struct Xdp {
-    links: Vec<OwnedFd>,
+    links: BTreeMap<u32, OwnedFd>,
     obj: Object,
     cfg: Settings,
     prev: Vec<u32>,
@@ -115,7 +116,7 @@ impl Xdp {
             })?;
         }
         let mut x = Self {
-            links: vec![],
+            links: BTreeMap::new(),
             obj,
             cfg: Settings {
                 idle_ns: flow.idle_ms * 1_000_000,
@@ -129,7 +130,32 @@ impl Xdp {
         x.update(picks)?;
         Ok(x)
     }
-    pub fn link(&mut self, index: u32, mode: &Mode) -> Result<()> {
+    pub fn reconcile(
+        &mut self,
+        dev: &crate::device::Devices,
+        mode: &Mode,
+        journal: &mut crate::device::Journal,
+    ) -> Result<()> {
+        self.links
+            .retain(|id, _| dev.queues.keys().any(|name| dev.ports[name] == *id));
+        for name in dev.queues.keys() {
+            let id = dev.ports[name];
+            if self.links.contains_key(&id) {
+                continue;
+            }
+            if let Err(e) = self.link(id, mode) {
+                eprintln!("XDP waiting for {name}: {e:#}");
+                continue;
+            }
+            if let Err(e) = journal.suspend_rps(dev, name) {
+                self.links.remove(&id);
+                return Err(e);
+            }
+            eprintln!("XDP attached {name} ifindex={id}");
+        }
+        Ok(())
+    }
+    fn link(&mut self, index: u32, mode: &Mode) -> Result<()> {
         vacant(index, mode)?;
         let prog =
             unsafe { b::bpf_object__find_program_by_name(self.obj.0, c"router_route".as_ptr()) };
@@ -143,7 +169,8 @@ impl Xdp {
         let fd = rc(unsafe {
             b::bpf_link_create(b::bpf_program__fd(prog), index as i32, b::BPF_XDP, &opt)
         })?;
-        self.links.push(unsafe { OwnedFd::from_raw_fd(fd) });
+        self.links
+            .insert(index, unsafe { OwnedFd::from_raw_fd(fd) });
         Ok(())
     }
     pub fn activate(&mut self) -> Result<()> {

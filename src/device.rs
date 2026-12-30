@@ -18,7 +18,7 @@ fn read(path: &str) -> Result<String> {
         .trim()
         .to_owned())
 }
-fn index(name: &str) -> Result<u32> {
+pub fn index(name: &str) -> Result<u32> {
     Ok(read(&format!("/sys/class/net/{name}/ifindex"))?.parse()?)
 }
 fn action(n: u32) -> Result<String> {
@@ -53,7 +53,7 @@ fn queues(dev: &str) -> Result<Vec<String>> {
     names.sort();
     Ok(names)
 }
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Default, PartialEq)]
 pub struct Devices {
     pub ports: BTreeMap<String, u32>,
     pub queues: BTreeMap<String, Vec<String>>,
@@ -66,17 +66,21 @@ impl Devices {
         let mut irqs = BTreeMap::new();
         if cfg.flow.enabled {
             for d in &cfg.flow.interfaces {
-                ports.insert(d.clone(), index(d)?);
-                qs.insert(d.clone(), queues(d)?);
+                if !Path::new(&format!("/sys/class/net/{d}")).try_exists()? {
+                    continue;
+                }
+                let id = index(d)?;
+                let rx = queues(d)?;
+                ports.insert(d.clone(), id);
+                qs.insert(d.clone(), rx);
             }
         }
         if cfg.irq.enabled {
             for d in &cfg.irq.interfaces {
+                if !Path::new(&format!("/sys/class/net/{d}/device")).try_exists()? {
+                    continue;
+                }
                 ports.insert(d.clone(), index(d)?);
-                ensure!(
-                    Path::new(&format!("/sys/class/net/{d}/device")).exists(),
-                    "IRQ needs physical interface {d}"
-                );
             }
             for entry in fs::read_dir("/sys/kernel/irq")? {
                 let Ok(n) = entry?.file_name().to_string_lossy().parse::<u32>() else {
@@ -85,7 +89,11 @@ impl Devices {
                 if let Ok(name) = action(n) {
                     // Accept only a single, exact interface action. Shared vectors, driver
                     // names, unrelated queue suffixes and manual IRQ numbers are excluded.
-                    if cfg.irq.interfaces.contains(&name) && Path::new(&irq_file(n)).exists() {
+                    if cfg.irq.interfaces.contains(&name)
+                        && ports.contains_key(&name)
+                        && Path::new(&irq_file(n)).exists()
+                        && Path::new(&format!("/sys/class/net/{name}/device")).exists()
+                    {
                         let d = format!("/sys/class/net/{name}/device/msi_irqs");
                         if Path::new(&d).is_dir() && !Path::new(&format!("{d}/{n}")).exists() {
                             continue;
@@ -94,7 +102,6 @@ impl Devices {
                     }
                 }
             }
-            ensure!(!irqs.is_empty(), "no unambiguous network IRQ");
         }
         Ok(Self {
             ports,
@@ -160,18 +167,29 @@ impl Journal {
         fs::rename(tmp, STATE)?;
         Ok(())
     }
-    pub fn suspend_rps(&mut self, dev: &Devices) -> Result<()> {
-        for (name, qs) in &dev.queues {
+    pub fn forget_removed(&mut self, dev: &Devices) {
+        self.masks
+            .retain(|(d, id, _, _)| dev.ports.get(d) == Some(id));
+        self.irqs.retain(|n, (d, id, _, _, _)| {
+            dev.ports.get(d) == Some(id) && dev.irqs.get(n) == Some(d)
+        });
+    }
+    pub fn suspend_rps(&mut self, dev: &Devices, name: &str) -> Result<()> {
+        let offset = self.masks.len();
+        if let Some(qs) = dev.queues.get(name) {
             for q in qs {
                 let old = read(&rps_file(name, q))?;
                 if !zero(&old) {
                     self.masks
-                        .push((name.clone(), dev.ports[name], q.clone(), old));
+                        .push((name.to_owned(), dev.ports[name], q.clone(), old));
                 }
             }
         }
+        if self.masks.len() == offset {
+            return Ok(());
+        }
         self.save()?;
-        for (d, i, q, old) in &self.masks {
+        for (d, i, q, old) in &self.masks[offset..] {
             let path = rps_file(d, q);
             ensure!(
                 index(d)? == *i && read(&path)? == *old,

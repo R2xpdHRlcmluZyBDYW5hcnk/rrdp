@@ -217,7 +217,7 @@ pub fn send(
 // Each channel is a local, ordered record socket. Registration v1:
 // version, socket role, interface name. Data header in network byte order:
 // peer address, requested source, port, link address, hop limit, ingress ID.
-use crate::route::{Routing, Snapshot};
+use crate::route::Routing;
 use anyhow::{ensure, Context, Result};
 use nix::{
     poll::{poll, PollFd, PollFlags, PollTimeout},
@@ -254,7 +254,7 @@ impl Settings {
         Ok(())
     }
 }
-pub fn start(r: &Routing, s: &Snapshot) -> Result<()> {
+pub fn start(r: &Routing, interval: Duration) -> Result<()> {
     let settings = r.relay_io.clone();
     if !settings.enabled {
         return Ok(());
@@ -276,10 +276,7 @@ pub fn start(r: &Routing, s: &Snapshot) -> Result<()> {
     };
     listener.bind(&socket2::SockAddr::unix(format!("\0{}", settings.socket))?)?;
     listener.listen(16)?;
-    let ports = [
-        (r.lan.clone(), s.ports[&0][0]),
-        (r.wan.clone(), s.ports[&r.wan_out().id][0]),
-    ];
+    let ports = [r.lan.clone(), r.wan.clone()];
     std::thread::Builder::new()
         .name("relay-io".into())
         .spawn(move || loop {
@@ -311,12 +308,13 @@ pub fn start(r: &Routing, s: &Snapshot) -> Result<()> {
                 );
                 let kind = request[1];
                 let name = std::str::from_utf8(&request[2..n])?;
-                let up = name == ports[1].0;
-                let (device, index) = &ports[usize::from(up)];
+                let up = name == ports[1];
+                let device = &ports[usize::from(up)];
                 ensure!(
                     device == name && crate::rules::control_role(kind as u32, v4, v6, up),
                     "invalid relay role"
                 );
+                let index = crate::device::index(device)?;
                 let socket = match kind {
                     1 | 2 => {
                         let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
@@ -333,24 +331,24 @@ pub fn start(r: &Routing, s: &Snapshot) -> Result<()> {
                         )?;
                         sock
                     }
-                    3 => dhcp_socket(name, *index)?,
-                    4 => router_socket(name, *index, up)?,
-                    5 => capture_socket(*index)?,
+                    3 => dhcp_socket(name, index)?,
+                    4 => router_socket(name, index, up)?,
+                    5 => capture_socket(index)?,
                     6 => icmp_socket(name, &[])?,
                     _ => anyhow::bail!("unknown role"),
                 };
                 socket.set_nonblocking(true)?;
                 peer.set_nonblocking(true)?;
                 peer.send(&[1])?;
-                Ok((kind, *index, socket))
+                Ok((kind, index, socket, device.clone()))
             };
             match register() {
-                Ok((kind, index, sock)) => {
+                Ok((kind, index, sock, name)) => {
                     eprintln!("relay I/O registered role={kind} ifindex={index}");
                     let _ = std::thread::Builder::new()
                         .name(format!("relay-{kind}"))
                         .spawn(move || {
-                            if let Err(e) = exchange(peer, sock, kind, index) {
+                            if let Err(e) = exchange(peer, sock, kind, index, &name, interval) {
                                 eprintln!("relay channel {kind}: {e:#}");
                             }
                         });
@@ -360,15 +358,32 @@ pub fn start(r: &Routing, s: &Snapshot) -> Result<()> {
         })?;
     Ok(())
 }
-fn exchange(peer: Socket, net: Socket, kind: u8, index: u32) -> Result<()> {
+fn exchange(
+    peer: Socket,
+    net: Socket,
+    kind: u8,
+    index: u32,
+    name: &str,
+    interval: Duration,
+) -> Result<()> {
     let mut record = vec![0u8; LIMIT];
     let mut control = nix::cmsg_space!(libc::in6_pktinfo, libc::c_int);
     let mut fds = [
         PollFd::new(peer.as_fd(), PollFlags::POLLIN),
         PollFd::new(net.as_fd(), PollFlags::POLLIN),
     ];
+    // Closing a stale channel asks its worker to register on the new device.
+    let timeout = PollTimeout::try_from(interval).unwrap_or(PollTimeout::MAX);
+    let mut checked = std::time::Instant::now();
     loop {
-        if let Err(e) = poll(&mut fds, PollTimeout::NONE) {
+        if checked.elapsed() >= interval {
+            ensure!(
+                crate::device::index(name)? == index,
+                "relay interface replaced"
+            );
+            checked = std::time::Instant::now();
+        }
+        if let Err(e) = poll(&mut fds, timeout) {
             if e == nix::errno::Errno::EINTR {
                 continue;
             }

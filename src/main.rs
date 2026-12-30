@@ -32,19 +32,34 @@ fn summary(picks: &[u32]) -> BTreeMap<u32, usize> {
 fn monitor(cfg: &Config, mode: &str) -> Result<()> {
     kernel()?;
     let pool = cfg.cpus()?;
-    let dev = Devices::scan(cfg)?;
-    dev.validate(false)?;
+    let mut dev = match Devices::scan(cfg) {
+        Ok(dev) => dev,
+        Err(e) if mode == "run" => {
+            eprintln!("CPU steering deferred: {e:#}");
+            Devices::default()
+        }
+        Err(e) => return Err(e),
+    };
+    if mode != "run" {
+        dev.validate(false)?;
+    }
     eprintln!(
         "CPUs {pool:?}, ports {:?}, IRQ {:?}, XDP {:?}",
         dev.ports, dev.irqs, dev.queues
     );
-    for name in dev.queues.keys() {
-        xdp::vacant(dev.ports[name], &cfg.flow.mode)?;
+    if mode != "run" {
+        for name in dev.queues.keys() {
+            xdp::vacant(dev.ports[name], &cfg.flow.mode)?;
+        }
     }
-    let mut prev = Sample::read(cfg.irq.enabled)?;
-    let mut last = dev.links(&pool)?;
+    let mut prev = Sample::read(!dev.irqs.is_empty())?;
+    let mut last = if mode == "run" {
+        Links::new()
+    } else {
+        dev.links(&pool)?
+    };
     sleep(cfg.delay());
-    let mut current = Sample::read(cfg.irq.enabled)?;
+    let mut current = Sample::read(!dev.irqs.is_empty())?;
     let load = current.busy(&prev, &pool);
     ensure!(!load.is_empty(), "no valid CPU sample");
     let picks = choices(&load, &cfg.flow)?;
@@ -66,18 +81,14 @@ fn monitor(cfg: &Config, mode: &str) -> Result<()> {
     }
     let mut journal = Journal::default();
     ensure!(cfg.cpus()? == pool, "affinity changed");
-    dev.validate(false)?;
     if let Some(x) = x.as_mut() {
-        for devname in dev.queues.keys() {
-            x.link(dev.ports[devname], &cfg.flow.mode)
-                .with_context(|| format!("exclusive XDP link on {devname}"))?;
+        if let Err(e) = x.reconcile(&dev, &cfg.flow.mode, &mut journal) {
+            eprintln!("XDP activation deferred: {e:#}");
         }
-        journal.suspend_rps(&dev)?;
-        dev.validate(true)?;
         x.activate()?;
     }
     let mut routing = if cfg.routing.enabled {
-        Some(route::Runtime::start(&cfg.routing)?)
+        Some(route::Runtime::start(&cfg.routing, cfg.delay())?)
     } else {
         None
     };
@@ -90,9 +101,25 @@ fn monitor(cfg: &Config, mode: &str) -> Result<()> {
             state.poll(&cfg.routing, n % cfg.monitor.report_samples == 0)?;
         }
         ensure!(cfg.cpus()? == pool, "effective CPU set changed, restarting");
-        dev.validate(true)?;
         let busy = current.busy(&prev, &pool);
-        let links = dev.links(&pool)?;
+        let links = (|| -> Result<Links> {
+            let scan = Devices::scan(cfg)?;
+            if scan != dev {
+                eprintln!("CPU steering ports {:?}, IRQ {:?}", scan.ports, scan.irqs);
+                dev = scan;
+                journal.forget_removed(&dev);
+                decision = Decision::default();
+            }
+            if let Some(x) = x.as_mut() {
+                x.reconcile(&dev, &cfg.flow.mode, &mut journal)?;
+            }
+            dev.validate(true)?;
+            dev.links(&pool)
+        })()
+        .unwrap_or_else(|e| {
+            eprintln!("CPU steering deferred: {e:#}");
+            Links::new()
+        });
         let active = links
             .iter()
             .filter_map(|(&irq, l)| {
@@ -121,17 +148,17 @@ fn monitor(cfg: &Config, mode: &str) -> Result<()> {
             decision.decide(&cfg.irq, &links, &active, &busy, start.elapsed())
         };
         if let Some((link, d)) = next {
-            ensure!(
-                cfg.cpus()? == pool && dev.links(&pool)? == links,
-                "topology changed"
-            );
-            journal.migrate(&link, d, &cfg.irq)?;
+            if cfg.cpus()? == pool && dev.links(&pool).is_ok_and(|now| now == links) {
+                if let Err(e) = journal.migrate(&link, d, &cfg.irq) {
+                    eprintln!("IRQ migration deferred: {e:#}");
+                }
+            }
         }
         last = links;
         prev = current;
         n = n.wrapping_add(1);
         sleep(cfg.delay());
-        current = Sample::read(cfg.irq.enabled)?;
+        current = Sample::read(!dev.irqs.is_empty())?;
     }
 }
 

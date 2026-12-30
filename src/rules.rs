@@ -12,6 +12,28 @@ macro_rules! verus {
 }
 
 verus! {
+    // The two banks each have an independent budget. Avoid a wrapping sum.
+    pub fn fits_bank(base:u64,geo:u64,limit:u64) -> (ok:bool)
+        ensures ok == (base as int + geo as int <= limit as int),
+    {
+        base <= limit && geo <= limit - base
+    }
+
+    pub fn inactive_bank(live:u32) -> (other:u32)
+        ensures other <= 1 && other != live &&
+            (live > 1 || other as int + live as int == 1),
+    {
+        if live == 0 {1} else {0}
+    }
+
+    pub fn commit_bank(live:u32,prepared:u32,persisted:bool) -> (selected:u32)
+        ensures (selected == live || (persisted && selected == prepared && prepared <= 1))
+            && (persisted || selected == live)
+            && ((selected != live) == (persisted && prepared != live && prepared <= 1)),
+    {
+        if persisted && prepared <= 1 {prepared} else {live}
+    }
+
     pub fn path_id(id: u32) -> (ok: bool)
         ensures ok == (1 <= id && id <= 62),
     {
@@ -56,6 +78,22 @@ verus! {
 // proof about NIC ordering, a compiler, or the Linux CPUMAP implementation.
 #[cfg(verus_keep_ghost)]
 verus! {
+    // External I/O is modeled by its success results. A failed map update
+    // preserves the previous selector. Prepare writes only the other bank.
+    pub fn geo_transaction(live:u32,base:u64,geo:u64,limit:u64,
+        valid:bool,staged:bool,stored:bool,selector_ok:bool) -> (out:u32)
+        requires live <= 1,
+        ensures out <= 1,
+            (out != live) == (valid && staged && stored && selector_ok
+                && base as int + geo as int <= limit as int),
+            out == live || out as int + live as int == 1,
+    {
+        if !valid || !fits_bank(base,geo,limit) || !staged { return live; }
+        let next=inactive_bank(live);
+        let selected=commit_bank(live,next,stored);
+        if selector_ok {selected} else {live}
+    }
+
     pub fn slot(old: u32, last: u64, candidate: u32, now: u64, idle: u64)
         -> (s: (u32,u64))
         requires now > 0,

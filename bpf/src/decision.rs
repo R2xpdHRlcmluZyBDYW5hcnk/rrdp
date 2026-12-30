@@ -30,6 +30,14 @@ verus! {
         if matched {allow} else {default_allow}
     }
 
+    pub fn egress(selected:u32,index:u32,down:bool) -> (out:u32)
+        ensures ((out <= 62) == (selected <= 62 && index != 0 && !down))
+            && (out == selected || out == 65)
+            && ((index != 0 && !down && selected <= 62) || out == 65),
+    {
+        if index == 0 || down || selected > 62 {65} else {selected}
+    }
+
     pub fn identities(origin:u32,expected_origin:u32,exit:u32,expected_exit:u32) -> (ok:bool)
         ensures ok == (origin == expected_origin && origin != 0 && exit == expected_exit && exit != 0),
     {

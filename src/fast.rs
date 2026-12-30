@@ -42,6 +42,29 @@ struct Bank {
     prefixes: Vec<[u32; 6]>,
     services: Vec<[u32; 3]>,
 }
+// Only prepare() creates a bank ready for a single selector update.
+pub(crate) struct Prepared([u32; 32]);
+
+pub(crate) fn capacity(s: &Snapshot, geo: &Database, limit: u32) -> Result<()> {
+    // Class domains are disjoint. Count each category independently even
+    // when two categories contain the same address prefix.
+    check_budget(routing_prefixes(s), geo, limit)
+}
+
+pub(crate) fn routing_prefixes(s: &Snapshot) -> u64 {
+    (s.paths.len() + s.proxies.len() + s.layers.iter().map(|l| l.routes.len()).sum::<usize>())
+        as u64
+}
+
+pub(crate) fn check_budget(base: u64, geo: &Database, limit: u32) -> Result<()> {
+    let count = geo.values().map(|n| n.v4.len() + n.v6.len()).sum::<usize>();
+    ensure!(
+        rules::fits_bank(base, count as u64, limit as u64),
+        "prefix limit exceeded (routing={base} GeoIP={count} limit={limit})"
+    );
+    Ok(())
+}
+
 pub struct Fast {
     _links: Vec<OwnedFd>,
     obj: Object,
@@ -272,16 +295,28 @@ impl Fast {
         this._links = links;
         Ok(this)
     }
-    pub fn refresh(&mut self, r: &Routing, s: &Snapshot, geo: &Database) -> Result<()> {
-        let next = 1 - self.current;
+    pub(crate) fn prepare(
+        &mut self,
+        r: &Routing,
+        s: &Snapshot,
+        geo: &Database,
+    ) -> Result<Prepared> {
+        capacity(s, geo, r.conntrack.prefixes)?;
+        let next = rules::inactive_bank(self.current);
+        let mut config = self.config;
+        config[0] = next;
+        config[21] = s.layers.len() as u32;
         let bank = &mut self.banks[next as usize];
         let routes = Map::<6, 6>::open(&self.obj, c"rr_routes")?;
         let groups = Map::<3, 1>::open(&self.obj, c"rr_cgroup")?;
-        for k in bank.prefixes.drain(..) {
+        // Keep the unprocessed keys on error for the next retry.
+        while let Some(&k) = bank.prefixes.last() {
             routes.remove(k)?;
+            bank.prefixes.pop();
         }
-        for k in bank.services.drain(..) {
+        while let Some(&k) = bank.services.last() {
             groups.remove(k)?;
+            bank.services.pop();
         }
         for (id, v) in &s.ports {
             Map::open(&self.obj, c"rr_ports")?.put([next * 64 + id], *v)?;
@@ -307,7 +342,6 @@ impl Fast {
                 entries.insert((2048 + i, ip, bits), [kind, id, a, b, c, d]);
             }
         }
-        self.config[21] = s.layers.len() as u32;
         for (&(ip, bits), &(kind, id, gw)) in &s.paths {
             let [a, b, c, d] = gw.map(words).unwrap_or_default();
             entries.insert((0, ip, bits), [kind, id, a, b, c, d]);
@@ -354,6 +388,33 @@ impl Fast {
             )?;
             bank.services.push(k);
         }
+        Ok(Prepared(config))
+    }
+
+    pub(crate) fn publish(&mut self, prepared: Prepared, persisted: Result<()>) -> Result<()> {
+        let config = prepared.0;
+        let selected = rules::commit_bank(self.current, config[0], persisted.is_ok());
+        persisted?;
+        ensure!(selected != self.current, "inactive bank required");
+        Map::open(&self.obj, c"rr_cfg")?.put([0], config)?;
+        self.config = config;
+        self.current = selected;
+        Ok(())
+    }
+
+    pub fn refresh(&mut self, r: &Routing, s: &Snapshot, geo: &Database) -> Result<()> {
+        for (name, id) in
+            std::iter::once((&r.lan, 0)).chain(r.outputs.values().map(|o| (&o.interface, o.id)))
+        {
+            match s.ports.get(&id) {
+                None => eprintln!("TCX waiting for {name} port={id}"),
+                Some(port) if port[8] & 16 != 0 => eprintln!("TCX down {name} port={id}"),
+                _ => {}
+            }
+        }
+        let prepared = self.prepare(r, s, geo)?;
+        self.publish(prepared, Ok(()))?;
+        // GeoIP changes alone never add, detach or reconfigure live links.
         let inputs = Map::open(&self.obj, c"rr_in")?;
         let stale: Vec<_> = self
             .devices
@@ -365,9 +426,6 @@ impl Fast {
             self.devices.remove(&dev);
             inputs.remove([dev])?;
         }
-        self.config[0] = next;
-        Map::open(&self.obj, c"rr_cfg")?.put([0], self.config)?;
-        self.current = next;
         self.retry_links = false;
         if self.tc >= 0 {
             for (&id, port) in s.ports.iter().rev() {
@@ -395,13 +453,12 @@ impl Fast {
                     Ok(())
                 });
                 if let Err(e) = result {
-                    let optional = id != 0 && !r.outputs.values().any(|out| out.id == id);
-                    if optional
-                        && e.downcast_ref::<std::io::Error>()
-                            .and_then(|e| e.raw_os_error())
-                            == Some(libc::ENODEV)
-                    {
-                        // A dynamic port may vanish between RTM_GETLINK and TCX attach.
+                    if matches!(
+                        e.downcast_ref::<std::io::Error>()
+                            .and_then(|e| e.raw_os_error()),
+                        Some(libc::ENODEV | libc::ENXIO | libc::ENETDOWN)
+                    ) {
+                        // Any link may vanish between RTM_GETLINK and TCX attach.
                         inputs.remove([dev])?;
                         self.retry_links = true;
                         continue;
