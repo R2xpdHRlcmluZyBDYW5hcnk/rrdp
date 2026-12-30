@@ -35,6 +35,57 @@ verus! {
     {
         origin != 0 && exit != 0 && origin == expected_origin && exit == expected_exit
     }
+    pub fn learn_pmtu(host_match:bool,local:bool) -> (ok:bool)
+        ensures ok == (host_match && local),
+    {
+        host_match && local
+    }
+
+    pub fn path_cap(link:u32,learned:u32,fresh:bool,transit:bool) -> (n:u32)
+        ensures n <= link && ((fresh && !transit) || n == link)
+            && (!fresh || transit || (n <= learned && (n == learned || n == link))),
+    {
+        if fresh && !transit && learned < link {learned} else {link}
+    }
+
+    pub fn combine_limits(a:u32,b:u32) -> (n:u32)
+        ensures (n == a || n == b) && (a == 0 || n <= a)
+            && (b == 0 || n <= b) && ((n == 0) == (a == 0 && b == 0)),
+    {
+        if a == 0 || (b != 0 && b < a) {b} else {a}
+    }
+
+    pub fn limit_mss(current:u32,limit:u32) -> (n:u32)
+        ensures n <= current && (limit == 0 || n <= limit)
+            && (limit != 0 || n == current)
+            && (limit == 0 || n == limit || n == current),
+    {
+        if limit != 0 && limit < current {limit} else {current}
+    }
+
+    pub fn host_mss(local_limit:u32,transit:bool,ingress:bool) -> (n:u32)
+        ensures n == (if transit || ingress {0u32} else {local_limit}),
+    {
+        if transit || ingress {0} else {local_limit}
+    }
+
+    pub fn clamp_mss(peer:u32,mtu:u32,v6:bool) -> (n:u32)
+        ensures n <= peer && (mtu <= (if v6 {60u32} else {40u32}) || (
+            n as int + (if v6 {60u32} else {40u32}) <= mtu as int
+            && (n == peer || n as int + (if v6 {60u32} else {40u32}) == mtu as int)
+            && (peer == 0 || n > 0))),
+    {
+        let headers:u32 = if v6 {60u32} else {40u32};
+        if mtu <= headers || peer <= mtu - headers {peer} else {mtu - headers}
+    }
+
+    pub fn ptb_valid(reported:u32,quoted:u32,ceiling:u32,v6:bool) -> (ok:bool)
+        ensures ok == (reported >= (if v6 {1280u32} else {68u32})
+            && reported < quoted && reported < ceiling),
+    {
+        reported >= (if v6 {1280u32} else {68u32}) && reported < quoted && reported < ceiling
+    }
+
 }
 
 #[cfg(any(feature = "router", verus_keep_ghost))]

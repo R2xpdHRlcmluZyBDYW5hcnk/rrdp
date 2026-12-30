@@ -111,9 +111,13 @@ printf '\n[[routing.rules]]\nprocess="rr-test-comm"\noutput="direct"\n' >>/run/t
 sed -i 's/^udp_seconds = .*/udp_seconds = 2/;s/^udp_stream_after_seconds = .*/udp_stream_after_seconds = 1/' /run/test.toml
 sed -e 's/eth0/eth2/g' -e '/^rules = \[$/a\    {destination="*:7072",protocol="udp",output="drop"},' examples/one-way.toml >>/run/test.toml
 if [[ -n "${RELAY4:-}" ]];then sed -i '/^\[routing.relay_io\]/,$s/^enabled = false/enabled = true/' /run/test.toml;fi
+sed -i 's/^adjust_mss = .*/adjust_mss = { eth2 = { ipv4 = 1200, ipv6 = 1440 } }/;s/^cache_seconds = .*/cache_seconds = 8/' /run/test.toml
 sysctl -w net.ipv4.ip_forward=0 net.ipv6.conf.all.forwarding=0
 "$bin" plan /run/test.toml >/run/plan
 cat /run/plan
+# Explicit IPv6 gateway and interface MSS fields must coexist in the snapshot.
+sed 's/^gateway6 = ""$/gateway6 = "2001:db8:2::2"/' /run/test.toml >/run/gateway.toml
+"$bin" plan /run/gateway.toml >/run/gateway-plan
 "$bin" guard eth2 /run/test.toml
 if ip netns exec ns2 ping -c1 -W1 10.2.0.1 >/dev/null;then exit 1;fi
 ip netns exec ns1 ping -c1 -W1 10.1.0.1
@@ -130,6 +134,7 @@ done
 grep READY /run/log
 test "$(sysctl -n net.ipv4.ip_forward)" = 0
 test "$(sysctl -n net.ipv6.conf.all.forwarding)" = 0
+source tests/pmtu.sh
 ip netns exec ns1 ping -c1 -W1 203.0.113.1
 ip netns exec ns1 ping -6 -c1 -W1 2001:db8:3::1
 
@@ -200,6 +205,7 @@ ip netns exec ns2 ping -c1 -W1 10.2.0.1
 echo 'guard persistence and removal PASS'
 # With no firewall section a WAN endpoint can initiate new sessions.
 sed '/^\[routing.firewall\]/,$d' /run/test.toml >/run/open.toml
+sed -i '/^\[routing.pmtu\]/,/^\[routing.conntrack\]/s/^enabled = true/enabled = false/' /run/open.toml
 ip -n ns2 route replace 10.1.0.2/32 via 10.2.0.1
 ip -n ns2 -6 route replace 2001:db8:1::2/128 via 2001:db8:2::1
 "$bin" run /run/open.toml >/run/secondlog 2>&1 &
@@ -217,9 +223,18 @@ if [[ -n "${RELAY4:-}" ]];then
 fi
 ip netns exec ns2 ping -c1 -W1 10.1.0.2
 ip netns exec ns2 ping -c1 -W1 2001:db8:1::2
+ip netns exec ns2 python3 tests/pmtu.py serve &
+mtu_pid=$!
+for i in {1..60};do test -e /run/mtu.ready && break; sleep .05; done
+test -e /run/mtu.ready
+ip netns exec ns1 python3 tests/pmtu.py 16 1500
+kill "$mtu_pid"
+wait "$mtu_pid" || :
+echo 'disabled MSS adjustment PASS'
 source tests/auto.sh
 nft list chain inet host forward | grep "counter packets 0 .*drop"
 kill "$pid"
 wait "$pid" || :
 "$bin" restore
+source tests/interface-mss.sh
 echo PASS

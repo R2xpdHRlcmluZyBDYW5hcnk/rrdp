@@ -72,6 +72,22 @@ gateway6 = ""
 masquerade4 = false
 masquerade6 = false
 
+# IP packet sizes are in bytes. MSS limits exclude the fixed IP/TCP headers.
+[routing.pmtu]
+enabled = true
+discover = true
+maximum_ipv4 = 1500
+maximum_ipv6 = 1500
+minimum_ipv4 = 576
+minimum_ipv6 = 1280
+cache_seconds = 600
+paths = 16384
+# Per-device limits apply to local and forwarded handshakes. Zero means unset.
+# adjust_mss = { eth0 = { ipv4 = 1200, ipv6 = 1440 } }
+adjust_mss = {}
+# Additional limit on locally originated SYN and SYN-ACK only.
+local_max_mss = { ipv4 = 0, ipv6 = 0 }
+
 # Optional access policy in examples/one-way.toml. Absent policy allows both directions.
 [routing.conntrack]
 sessions = 65536

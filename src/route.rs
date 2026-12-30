@@ -29,6 +29,8 @@ pub struct Routing {
     pub forward_ipv4: bool,
     pub forward_ipv6: bool,
     pub firewall: Option<Firewall>,
+    #[serde(default = "template_pmtu")]
+    pub pmtu: Pmtu,
     pub conntrack: Conntrack,
     pub relay_io: crate::relay_io::Settings,
     pub geoip_file: String,
@@ -85,6 +87,7 @@ impl Routing {
             matches!(self.reverse_path.as_str(), "off" | "loose" | "strict"),
             "invalid reverse_path"
         );
+        self.pmtu.validate()?;
         self.conntrack.validate()?;
         if let Some(f) = &self.firewall {
             f.validate()?;
@@ -387,6 +390,64 @@ pub struct Conntrack {
     pub nat_port_max: u16,
     pub nat_attempts: u32,
 }
+#[derive(Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct MssLimits {
+    pub ipv4: u16,
+    pub ipv6: u16,
+}
+#[derive(Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Pmtu {
+    pub adjust_mss: BTreeMap<String, MssLimits>,
+    pub local_max_mss: MssLimits,
+    pub enabled: bool,
+    pub discover: bool,
+    pub minimum_ipv4: u32,
+    pub minimum_ipv6: u32,
+    pub maximum_ipv4: u32,
+    pub maximum_ipv6: u32,
+    pub cache_seconds: u32,
+    pub paths: u32,
+}
+
+// Upgrade older configurations without duplicating defaults in the binary.
+fn template_pmtu() -> Pmtu {
+    let t: toml::Value = toml::from_str(crate::policy::TEMPLATE).expect("embedded template");
+    t["routing"]["pmtu"]
+        .clone()
+        .try_into()
+        .expect("embedded PMTU settings")
+}
+impl Pmtu {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            self.adjust_mss.keys().all(|dev| iface(dev)),
+            "invalid MSS interface"
+        );
+        for limits in self.adjust_mss.values().chain([&self.local_max_mss]) {
+            ensure!(
+                (limits.ipv4 == 0 || (32..=65535 - 40).contains(&limits.ipv4))
+                    && (limits.ipv6 == 0 || (32..=65535 - 60).contains(&limits.ipv6)),
+                "invalid TCP MSS limit"
+            );
+        }
+        for (family, minimum, maximum, floor) in [
+            (4, self.minimum_ipv4, self.maximum_ipv4, 68),
+            (6, self.minimum_ipv6, self.maximum_ipv6, 1280),
+        ] {
+            ensure!(
+                minimum >= floor && minimum <= maximum && maximum <= u16::MAX as u32,
+                "invalid IPv{family} PMTU range"
+            );
+        }
+        ensure!(
+            self.cache_seconds > 0 && self.paths > 0,
+            "invalid PMTU cache settings"
+        );
+        Ok(())
+    }
+}
 impl Firewall {
     fn validate(&self) -> Result<()> {
         ensure!(
@@ -440,7 +501,7 @@ pub struct Snapshot {
     pub services: Vec<(String, u64)>,
     pub layers: Vec<Layer>,
     pub devices: BTreeMap<String, u32>,
-    pub ports: BTreeMap<u32, [u32; 16]>,
+    pub ports: BTreeMap<u32, [u32; 18]>,
     pub proxies: BTreeSet<(u32, IpAddr)>,
 }
 pub fn prefix(dest: &str) -> Result<(IpAddr, u8)> {
@@ -609,7 +670,11 @@ fn snapshot(r: &Routing, previous: Option<&Snapshot>) -> Result<Snapshot> {
     }
     for dev in devices {
         let name = dev["ifname"].as_str().unwrap_or_default();
-        let mut port = [0; 16];
+        let mut port = [0; 18];
+        if let Some(limits) = r.pmtu.adjust_mss.get(name) {
+            port[16] = limits.ipv4.into();
+            port[17] = limits.ipv6.into();
+        }
         for a in dev["addr_info"].as_array().into_iter().flatten() {
             for field in ["local", "broadcast"] {
                 let Some(addr) = a[field].as_str() else {
@@ -662,7 +727,7 @@ fn snapshot(r: &Routing, previous: Option<&Snapshot>) -> Result<Snapshot> {
                 port[9] = crate::endpoint::words(out.gateway4.parse()?)[0];
             }
             if !out.gateway6.is_empty() {
-                port[10..].copy_from_slice(&crate::endpoint::words(out.gateway6.parse()?));
+                port[10..14].copy_from_slice(&crate::endpoint::words(out.gateway6.parse()?));
             }
         }
         port[8] |= 4 * u32::from(source_nat(&r.masquerade4_from, name))

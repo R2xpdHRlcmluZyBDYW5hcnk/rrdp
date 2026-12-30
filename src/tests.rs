@@ -170,3 +170,70 @@ fn reject_ambiguous_policy_and_untrusted_tokens() {
         );
     }
 }
+
+#[test]
+fn pmtu_template_and_validation() {
+    let mut raw: toml::Value = toml::from_str(TEMPLATE).unwrap();
+    let routing = raw["routing"].as_table_mut().unwrap();
+    let section = routing.remove("pmtu").unwrap();
+    let inherited = Config::parse(&toml::to_string(&raw).unwrap())
+        .unwrap()
+        .routing
+        .pmtu;
+    assert_eq!(
+        inherited.maximum_ipv4 as i64,
+        section["maximum_ipv4"].as_integer().unwrap()
+    );
+    assert_eq!(
+        inherited.maximum_ipv6 as i64,
+        section["maximum_ipv6"].as_integer().unwrap()
+    );
+    for (name, value) in [
+        ("minimum_ipv4", 67),
+        ("minimum_ipv6", 1279),
+        ("maximum_ipv6", 65536),
+        ("maximum_ipv4", 500),
+        ("cache_seconds", 0),
+        ("paths", 0),
+    ] {
+        let mut bad = section.clone();
+        bad[name] = toml::Value::Integer(value);
+        raw["routing"]
+            .as_table_mut()
+            .unwrap()
+            .insert("pmtu".into(), bad);
+        assert!(
+            Config::parse(&toml::to_string(&raw).unwrap()).is_err(),
+            "{name}"
+        );
+    }
+    let mut partial = section.clone();
+    partial.as_table_mut().unwrap().remove("maximum_ipv6");
+    raw["routing"]
+        .as_table_mut()
+        .unwrap()
+        .insert("pmtu".into(), partial);
+    assert!(Config::parse(&toml::to_string(&raw).unwrap()).is_err());
+}
+
+#[test]
+fn interface_mss_limits() {
+    let cfg = Config::parse(TEMPLATE).unwrap();
+    assert!(cfg.routing.pmtu.adjust_mss.is_empty());
+    let limits = TEMPLATE.replace(
+        "adjust_mss = {}",
+        "adjust_mss = { eth0 = { ipv4 = 1200, ipv6 = 1440 } }",
+    );
+    let cfg = Config::parse(&limits).unwrap();
+    assert_eq!(cfg.routing.pmtu.adjust_mss["eth0"].ipv4, 1200);
+    for bad in [
+        limits.replace("ipv4 = 1200", "ipv4 = 1"),
+        limits.replace("eth0 = {", r#""../dev" = {"#),
+        limits.replace("ipv6 = 1440", "ipv6 = 65536"),
+        limits.replace("adjust_mss =", "mistyped_mss ="),
+    ] {
+        assert!(Config::parse(&bad).is_err());
+    }
+    let low = TEMPLATE.replace("maximum_ipv4 = 1500", "maximum_ipv4 = 1280");
+    assert!(Config::parse(&low).is_ok());
+}

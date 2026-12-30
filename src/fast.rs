@@ -47,7 +47,7 @@ pub struct Fast {
     obj: Object,
     banks: [Bank; 2],
     current: u32,
-    config: [u32; 22],
+    config: [u32; 32],
     pub retry_links: bool,
     tc: i32,
     local: Option<i32>,
@@ -76,7 +76,8 @@ impl Fast {
             tc = early;
         }
         let socket = prog(c"remember_comm", comm)?;
-        let host = r.local_output || r.firewall.is_some();
+        let m = &r.pmtu;
+        let host = r.local_output || r.firewall.is_some() || m.enabled;
         let mut local = prog(c"rr_local", !guard && host)?;
         let early_out = prog(c"rr_boot_out", guard)?;
         if guard {
@@ -90,6 +91,9 @@ impl Fast {
         if !guard {
             for n in [c"rr_ct", c"rr_reverse"] {
                 obj.resize(n, fw.sessions)?;
+            }
+            if m.enabled && m.discover {
+                obj.resize(c"rr_pmtu", m.paths)?;
             }
             obj.resize(c"rr_frag", fw.fragments)?;
             obj.resize(c"rr_routes", fw.prefixes * 2)?;
@@ -222,6 +226,16 @@ impl Fast {
             u32::from(r.relay_io.enabled),
             u32::from(r.local_output),
             0,
+            u32::from(m.enabled),
+            u32::from(m.discover),
+            m.minimum_ipv4,
+            m.minimum_ipv6,
+            m.maximum_ipv4,
+            m.maximum_ipv6,
+            m.cache_seconds,
+            0,
+            m.local_max_mss.ipv4.into(),
+            m.local_max_mss.ipv6.into(),
         ];
         let mut this = Self {
             _links: vec![],
@@ -274,7 +288,7 @@ impl Fast {
         }
         for id in 0..=62 {
             if !s.ports.contains_key(&id) {
-                Map::open(&self.obj, c"rr_ports")?.put([next * 64 + id], [0; 16])?;
+                Map::open(&self.obj, c"rr_ports")?.put([next * 64 + id], [0; 18])?;
             }
         }
         let iface = Map::open(&self.obj, c"rr_iface")?;
@@ -401,22 +415,23 @@ impl Fast {
         Ok(())
     }
     pub fn stats(&self) -> Result<()> {
-        let mut rows = vec![[0u64; 8]; rc(unsafe { b::libbpf_num_possible_cpus() })? as usize];
+        let mut rows = vec![[0u64; 11]; rc(unsafe { b::libbpf_num_possible_cpus() })? as usize];
         rc(unsafe {
             b::bpf_map_lookup_elem(
-                self.obj.fd(c"rr_stats", 64)?,
+                self.obj.fd(c"rr_stats", 88)?,
                 (&0u32 as *const u32).cast(),
                 rows.as_mut_ptr().cast(),
             )
         })?;
-        let mut total = [0u64; 8];
+        let mut total = [0u64; 11];
         for row in rows {
             for (i, n) in row.into_iter().enumerate() {
                 total[i] = total[i].wrapping_add(n);
             }
         }
-        let [tx, nat, deny, invalid, miss, mtu, error, related] = total;
+        let [tx, nat, deny, invalid, miss, mtu, error, related, clamp4, clamp6, ptb] = total;
         eprintln!("TCX tx={tx} nat={nat} deny={deny} invalid={invalid} miss={miss} mtu={mtu} error={error} related={related}");
+        eprintln!("PMTU clamp4={clamp4} clamp6={clamp6} ptb={ptb}");
         Ok(())
     }
 }
@@ -467,7 +482,7 @@ pub fn guard(iface: &str, r: &Routing) -> Result<()> {
     );
     firewall.rules.retain(|a| a.early);
     let mut s = Snapshot::default();
-    let mut link = [0; 16];
+    let mut link = [0; 18];
     link[0] = r.index(iface)?;
     link[1] = match fs::read_to_string(format!("/sys/class/net/{iface}/type"))?.trim() {
         "1" => 0,

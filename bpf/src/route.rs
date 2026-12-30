@@ -39,7 +39,9 @@ record!(Port {
     masq: u32,
     gw4: u32,
     gw6: Addr,
-    mac: [u8; 8]
+    mac: [u8; 8],
+    adjust4: u32,
+    adjust6: u32
 });
 record!(Config {
     bank: u32,
@@ -63,7 +65,17 @@ record!(Config {
     strict: u32,
     relay: u32,
     local_output: u32,
-    table_count: u32
+    table_count: u32,
+    clamp: u32,
+    discover: u32,
+    min4: u32,
+    min6: u32,
+    max4: u32,
+    max6: u32,
+    cache: u32,
+    reserved: u32,
+    local4: u32,
+    local6: u32
 });
 record!(Filter {
     src: Addr,
@@ -111,7 +123,10 @@ record!(Stats {
     miss: u64,
     mtu: u64,
     error: u64,
-    related: u64
+    related: u64,
+    clamp4: u64,
+    clamp6: u64,
+    ptb: u64
 });
 record!(Session {
     generation: u64,
@@ -946,6 +961,9 @@ pub unsafe extern "C" fn rr_local(s: *mut Skb) -> i32 {
         return NEXT;
     }
     let id = host_flow(p, false);
+    if id <= 62 && pmtu::apply(s, p, id, false, false) != 0 {
+        return DROP;
+    }
     if id == p.input {
         return NEXT;
     }
@@ -1365,8 +1383,11 @@ fn drop_count(counter: &mut u64) -> i32 {
     DROP
 }
 #[inline(always)]
-unsafe fn host_verdict(p: &Packet, stats: &mut Stats) -> i32 {
+unsafe fn host_verdict(s: *mut Skb, p: &Packet, stats: &mut Stats) -> i32 {
     if host_ok(p) != 0 {
+        if pmtu::apply(s, p, p.input, true, false) != 0 {
+            return drop_count(&mut stats.error);
+        }
         PASS
     } else {
         drop_count(&mut stats.deny)
@@ -1424,7 +1445,7 @@ pub unsafe extern "C" fn rr_forward(s: *mut Skb) -> i32 {
     p.reply = 0;
     p.host_input = local as u32;
     if local && p.path.kind != 2 {
-        return host_verdict(p, stats);
+        return host_verdict(s, p, stats);
     }
     if !local {
         policy(p);
@@ -1443,7 +1464,7 @@ pub unsafe extern "C" fn rr_forward(s: *mut Skb) -> i32 {
             p.key.sport = (*f).sport;
             p.key.dport = (*f).dport;
         } else if local {
-            return host_verdict(p, stats);
+            return host_verdict(s, p, stats);
         } else if p.cfg.strict != 0 {
             return drop_count(&mut stats.invalid);
         }
@@ -1453,6 +1474,13 @@ pub unsafe extern "C" fn rr_forward(s: *mut Skb) -> i32 {
     } else {
         track(p)
     };
+    if p.icmp_error != 0
+        && p.cfg.clamp != 0
+        && p.cfg.discover != 0
+        && decision::learn_pmtu(ok == 2, p.host_input != 0)
+    {
+        pmtu::feedback(s, p);
+    }
     if ok == 2 {
         return PASS;
     }
@@ -1460,7 +1488,7 @@ pub unsafe extern "C" fn rr_forward(s: *mut Skb) -> i32 {
         stats.related += 1
     }
     if ok == 0 && local {
-        return host_verdict(p, stats);
+        return host_verdict(s, p, stats);
     }
     if ok == 0 && p.cfg.strict == 0 {
         ok = untracked(p)
@@ -1524,6 +1552,10 @@ pub unsafe extern "C" fn rr_forward(s: *mut Skb) -> i32 {
         stats.mtu += 1;
         return problem(s, p, out.mtu);
     }
+    let reply = p.reply != 0;
+    if pmtu::apply(s, p, if reply { p.input } else { id }, reply, true) != 0 {
+        return drop_count(&mut stats.error);
+    }
     let ttl = (p.ttl - 1) as u8;
     if (p.key.af == 4 && bpf_l3_csum_replace(s, p.l2 + 10, p.ttl as _, ttl as _, 2) != 0)
         || !put(s, p.l2 + if p.key.af == 4 { 8 } else { 7 }, &ttl)
@@ -1583,3 +1615,6 @@ unsafe fn translation(p: &Packet, out: &Port) -> u32 {
     }
     flags & if p.key.af == 4 { 1 } else { 2 }
 }
+
+#[path = "pmtu.rs"]
+mod pmtu;
