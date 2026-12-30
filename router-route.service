@@ -1,0 +1,28 @@
+[Unit]
+Description=Dual-stack policy routing, TC forwarding and CPU steering
+After=network-online.target nftables.service systemd-sysctl.service
+Wants=network-online.target
+ConditionPathExists=/etc/router-route/config.toml
+ConditionPathExists=!/etc/udev/rules.d/99-router-cpu-affinity.rules
+
+[Service]
+Type=exec
+ExecCondition=/bin/sh -c '! /usr/bin/systemctl --quiet is-active irqbalance.service router-flow.service router-irq-load.service router-cpu-affinity.service'
+ExecStart=/usr/sbin/router-route run /etc/router-route/config.toml
+ExecStopPost=/usr/sbin/router-route restore
+StateDirectory=router-route
+StateDirectoryMode=0750
+RuntimeDirectory=router-route
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+UMask=0077
+Restart=on-failure
+RestartSec=15s
+ProtectHome=yes
+PrivateTmp=yes
+ProtectSystem=strict
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

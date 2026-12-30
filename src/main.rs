@@ -1,0 +1,186 @@
+mod device;
+mod endpoint;
+mod fast;
+mod geo;
+mod policy;
+mod route;
+mod rules;
+mod xdp;
+use anyhow::{ensure, Context, Result};
+use device::{Devices, Journal};
+use policy::*;
+use std::{collections::BTreeMap, env, fs, thread::sleep, time::Instant};
+
+fn kernel() -> Result<()> {
+    let version = fs::read_to_string("/proc/sys/kernel/osrelease")?;
+    let mut nums = version.split('.');
+    let major = nums.next().context("kernel")?.parse::<u32>()?;
+    let minor = nums.next().context("kernel")?.parse::<u32>()?;
+    ensure!((major, minor) >= (6, 12), "requires Linux >= 6.12");
+    Ok(())
+}
+
+fn summary(picks: &[u32]) -> BTreeMap<u32, usize> {
+    let mut count = BTreeMap::new();
+    for cpu in picks {
+        *count.entry(*cpu).or_default() += 1;
+    }
+    count
+}
+
+fn monitor(cfg: &Config, mode: &str) -> Result<()> {
+    kernel()?;
+    let pool = cfg.cpus()?;
+    let dev = Devices::scan(cfg)?;
+    dev.validate(false)?;
+    eprintln!(
+        "CPUs {pool:?}, ports {:?}, IRQ {:?}, XDP {:?}",
+        dev.ports, dev.irqs, dev.queues
+    );
+    for name in dev.queues.keys() {
+        xdp::vacant(dev.ports[name], &cfg.flow.mode)?;
+    }
+    let mut prev = Sample::read(cfg.irq.enabled)?;
+    let mut last = dev.links(&pool)?;
+    sleep(cfg.delay());
+    let mut current = Sample::read(cfg.irq.enabled)?;
+    let load = current.busy(&prev, &pool);
+    ensure!(!load.is_empty(), "no valid CPU sample");
+    let picks = choices(&load, &cfg.flow)?;
+    eprintln!(
+        "busy (basis points) {load:?}, new slot weights {:?}",
+        summary(&picks)
+    );
+    if mode == "preview" {
+        return Ok(());
+    }
+    let mut x = if cfg.flow.enabled {
+        Some(xdp::Xdp::prepare(&pool, &cfg.flow, &picks)?)
+    } else {
+        None
+    };
+    if mode == "probe" {
+        eprintln!("PROBE passed without attaching or writing IRQ/RPS");
+        return Ok(());
+    }
+    let mut journal = Journal::default();
+    ensure!(cfg.cpus()? == pool, "affinity changed");
+    dev.validate(false)?;
+    if let Some(x) = x.as_mut() {
+        for devname in dev.queues.keys() {
+            x.link(dev.ports[devname], &cfg.flow.mode)
+                .with_context(|| format!("exclusive XDP link on {devname}"))?;
+        }
+        journal.suspend_rps(&dev)?;
+        dev.validate(true)?;
+        x.activate()?;
+    }
+    let mut routing = if cfg.routing.enabled {
+        Some(route::Runtime::start(&cfg.routing)?)
+    } else {
+        None
+    };
+    let start = Instant::now();
+    let mut decision = Decision::default();
+    let mut n = 0u64;
+    eprintln!("READY effective CPUs {pool:?}, mode {:?}", cfg.flow.mode);
+    loop {
+        if let Some(state) = routing.as_mut() {
+            state.poll(&cfg.routing, n % cfg.monitor.report_samples == 0)?;
+        }
+        ensure!(cfg.cpus()? == pool, "effective CPU set changed, restarting");
+        dev.validate(true)?;
+        let busy = current.busy(&prev, &pool);
+        let links = dev.links(&pool)?;
+        let active = links
+            .iter()
+            .filter_map(|(&irq, l)| {
+                let inc = current.counters.get(&irq)? > prev.counters.get(&irq)?;
+                (inc && last.get(&irq) == Some(l)).then_some(irq)
+            })
+            .collect::<Set>();
+        if let Some(x) = x.as_mut() {
+            if !busy.is_empty() {
+                x.update(&choices(&busy, &cfg.flow)?)?;
+            }
+            if n % cfg.monitor.report_samples == 0 {
+                let s = x.stats()?;
+                eprintln!("STATS {s:?} busy_bp={busy:?}");
+                ensure!(s.redirect_failed == 0, "CPUMAP redirect lookup failure");
+            }
+        }
+        // Bring any IRQ outside the service's allowed set into that set before
+        // balancing. Do not disturb an idle interface or an already eligible IRQ.
+        let outside = links.values().find(|l| !pool.contains(&l.cpu));
+        let next = if let Some(l) = outside {
+            busy.iter()
+                .min_by_key(|(cpu, b)| (links.values().any(|a| a.cpu == **cpu), **b, **cpu))
+                .map(|(&d, _)| (l.clone(), d))
+        } else {
+            decision.decide(&cfg.irq, &links, &active, &busy, start.elapsed())
+        };
+        if let Some((link, d)) = next {
+            ensure!(
+                cfg.cpus()? == pool && dev.links(&pool)? == links,
+                "topology changed"
+            );
+            journal.migrate(&link, d, &cfg.irq)?;
+        }
+        last = links;
+        prev = current;
+        n = n.wrapping_add(1);
+        sleep(cfg.delay());
+        current = Sample::read(cfg.irq.enabled)?;
+    }
+}
+
+fn cleanup() -> Result<()> {
+    route::restore().and(device::restore())
+}
+fn main() -> Result<()> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    match args.as_slice() {
+        [cmd] if cmd == "defaults" => {
+            print!("{TEMPLATE}");
+            Ok(())
+        }
+        [cmd] if cmd == "restore" => {
+            let _lock = device::lock()?;
+            cleanup()
+        }
+        [cmd, path]
+            if matches!(
+                cmd.as_str(),
+                "plan" | "fetch" | "check" | "preview" | "probe" | "run"
+            ) =>
+        {
+            let cfg = Config::parse(&fs::read_to_string(path).context("read configuration")?)?;
+            if cmd == "plan" {
+                print!("{}", route::plan(&cfg.routing)?);
+                return Ok(());
+            }
+            if cmd == "fetch" {
+                return route::fetch(&cfg.routing);
+            }
+            if cmd == "check" {
+                println!("configuration OK");
+                return Ok(());
+            }
+            if cmd != "run" {
+                return monitor(&cfg, cmd);
+            }
+            let _lock = device::lock()?;
+            cleanup()?;
+            // systemd also runs restore in ExecStopPost after signals or a crash.
+            let result = monitor(&cfg, cmd);
+            let recovery = cleanup();
+            result.and(recovery)
+        }
+        _ => {
+            anyhow::bail!("router-route defaults | restore | plan|fetch|check|preview|probe|run <config.toml>")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
