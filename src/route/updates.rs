@@ -171,7 +171,7 @@ pub fn fetch(r: &Routing) -> Result<()> {
     let staged = download(r)?;
     fast::capacity(&snapshot(r, None)?, &staged.image.db, r.conntrack.prefixes)?;
     staged.store(r)?;
-    eprintln!("GeoIP updated");
+    info!("GeoIP updated");
     Ok(())
 }
 
@@ -323,7 +323,7 @@ impl State {
         let seconds = match self.step(r, s, fast) {
             Ok(false) => return,
             Ok(true) => {
-                eprintln!("GeoIP updated: routing snapshot published");
+                info!("GeoIP updated: routing snapshot published");
                 r.interval_seconds
             }
             Err(e) => {

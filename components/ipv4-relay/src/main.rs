@@ -84,7 +84,7 @@ fn usage(program: &str) {
         \t-f\t\tLog to stderr instead of syslog\n\
         \t-v\t\tPrint version and exit\n\
         \t-h\t\tPrint this help text and exit",
-        logging::DEFAULT_LEVEL
+        logging::default_level()
     );
 }
 
@@ -118,7 +118,7 @@ fn main() -> ExitCode {
         logging::set_level(level);
     }
     if !nix::unistd::geteuid().is_root() {
-        eprintln!(
+        log::info!(
             "Not running as root - relying on CAP_NET_RAW/CAP_NET_ADMIN/CAP_NET_BIND_SERVICE"
         );
     }

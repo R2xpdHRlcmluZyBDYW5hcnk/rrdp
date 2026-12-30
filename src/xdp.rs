@@ -151,7 +151,7 @@ impl Xdp {
                 self.links.remove(&id);
                 return Err(e);
             }
-            eprintln!("XDP attached {name} ifindex={id}");
+            info!("XDP attached {name} ifindex={id}");
         }
         Ok(())
     }

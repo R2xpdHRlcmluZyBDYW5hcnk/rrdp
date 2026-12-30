@@ -66,7 +66,7 @@ auto_interfaces 自动发现本网络命名空间中已启用的以太网接口�
 
 运行中自动更新在后台下载，手动执行 fetch 或原子替换本地文件后也会在轮询时重读。程序检查文件大小、所需分组及完整快照容量。GeoIP 与路由、策略和代理邻居共用 `conntrack.prefixes` 预算。新快照写入备用表后才切换生效，保留现有连接跟踪和接口挂载，无需重启。
 
-日志中的 `GeoIP updated` 表示更新成功。下载、校验、容量检查、写盘或发布失败时，守护进程记录 `GeoIP retained`，继续使用旧表。内存保留一份最近可用的文件内容，发现外部替换的文件无效或被删除时尝试恢复磁盘缓存。若恢复失败，重启前需先修复缓存。
+开启 info 日志后，`GeoIP updated` 表示更新成功。下载、校验、容量检查、写盘或发布失败时，守护进程记录 `GeoIP retained`，继续使用旧表。内存保留一份最近可用的文件内容，发现外部替换的文件无效或被删除时尝试恢复磁盘缓存。若恢复失败，重启前需先修复缓存。
 
 ## 路径 MTU 和 TCP MSS
 
@@ -94,6 +94,16 @@ local_max_mss = { ipv4 = 0, ipv6 = 0 }
 [IPv4](components/ipv4-relay) 和 [IPv6](components/ipv6-relay) 组件随本仓库维护，使用独立安装包和原有 systemd 服务。独立模式直接打开协议套接字。要统一收发，请在 routing.relay_io 启用 enabled，核对两个服务名，将两个服务的 RELAY_IO_SOCKET 环境变量配置为同一 socket 名，并配置启动顺序。组件 JSON 中的上下游名称须与路由配置一致。参考 [服务覆盖配置](examples/relay-io.conf)。
 
 委托模式下，主进程验证本机 Unix SEQPACKET 对端凭据、systemd 单元和接口角色。DHCP、RA、探测与邻居监听由路由进程收发，协议引擎处理租约、路由与代理邻居表。TCX 根据代理表和直连路由回答代理 ARP 和 NDP。本机自身地址的应答仍由内核负责。连接中断时引擎退出，由 systemd 重启。启用 SELinux 时需核对本地服务域的 Unix 套接字权限。可设置 socket_context 指定监听套接字的 SELinux 上下文，空字符串使用系统默认值。撤销委托时同时移除两个覆盖配置、关闭 relay_io 并重新启动相应服务。
+
+IPv6 邻居探测使用独立的确认通道。中继在添加临时 `/128` 路由后请求路由进程发包，收到内核发送结果后清理路由。确认只表示本机发送结果，不等待远端回应。`routing.relay_io.probe_timeout_ms` 指定等待确认的毫秒数，默认为 250。超时、通道断开或响应格式错误时同样清理临时路由，下一次探测使用新通道，避免误用迟到的确认。
+
+委托模式下先升级 router-route 至 0.2.3 或以上，再使用 ipv6-relay 0.3.7。旧版 IPv6 中继使用不带确认的通道，两端升级后才能修复临时路由过早撤销的问题。
+
+## 运行日志
+
+`monitor.log_level` 默认为 `"error"`，仅输出错误。临时改为 `"info"` 并重启服务可查看接口变化、CPU 负载、转发计数和 GeoIP 更新结果。`check`、`plan`、`preview`、`probe` 等手动命令仍会显示结果。
+
+两个中继各自使用配置文件中的 `global.log_level`。新模板默认 `3`，仅记录错误。需要诊断时改为 `6` 查看一般信息或 `7` 查看调试信息。升级会保留旧配置中显式设置的级别。
 
 ## 安装和升级
 
@@ -140,6 +150,7 @@ bin=target/x86_64-unknown-linux-gnu/release/router-route
 sudo env ROUTER_BPF_DIR="$ROUTER_BPF_DIR" bash tests/netns.sh "$bin"
 sudo bash tests/geoip.sh "$bin"
 sudo bash tests/links.sh "$bin"
+sudo env RELAY6="$PWD/target/protocols/x86_64-unknown-linux-musl/release/ipv6-relay" bash tests/probes.sh "$bin"
 sudo env TEST_DB=/var/lib/router-route/geoip.dat \
     RELAY4="$PWD/target/protocols/x86_64-unknown-linux-musl/release/ipv4-relay" \
     RELAY6="$PWD/target/protocols/x86_64-unknown-linux-musl/release/ipv6-relay" \
@@ -150,4 +161,4 @@ GeoIP 热更新测试使用 OpenSSL 在隔离命名空间内生成临时证书�
 
 未设置 ROUTER_BPF_DIR 时 Cargo 自动调用 build-bpf.sh。设置该变量时每次修改 bpf 源码后先重新生成对象。BPF_TOOLCHAIN 可指定带 rust-src 的 nightly 工具链。发布构建在 WSL 中使用 rustc 1.103.0-nightly、bpf-linker 0.13.0 和 bpfel v3，测试计数程序单独编译，不在守护进程中运行。
 
-Verus 直接检查数据平面的默认动作、不可用出口的拒绝条件、接口身份、CPU 重选条件、MSS 上限、接口上限合并、本机与过境的学习条件、缓存使用范围和过大报文的数值约束，控制平面中生成 TCP、UDP、ICMP、反向校验和准入决策表的函数，以及组件的协议判断和记录长度边界。GeoIP 证明在单写者和表选择器原子更新的前提下检查容量计算和事务模型，验证候选数据无效、超限、写入或切换失败时仍选择原表。CPU 桶证明假设单桶加锁，报文证明假设输入元组、方向、单调时钟与表索引正确。Z3 另检查 CPU 和规则优先级模型。证明范围不覆盖内核、硬件、外部组件或整个 eBPF 指令序列。
+Verus 直接检查数据平面的默认动作、不可用出口的拒绝条件、接口身份、CPU 重选条件、MSS 上限、接口上限合并、本机与过境的学习条件、缓存使用范围和过大报文的数值约束，控制平面中生成 TCP、UDP、ICMP、反向校验和准入决策表的函数，以及组件的协议判断和记录长度边界。GeoIP 证明在单写者和表选择器原子更新的前提下检查容量计算和事务模型，验证候选数据无效、超限、写入或切换失败时仍选择原表。IPv6 探测验证检查协议版本、发送状态和确认记录的长度。临时路由生命周期模型假设每条有序通道只有一个未完成的请求，通道异常后丢弃，路由清理成功。CPU 桶证明假设单桶加锁，报文证明假设输入元组、方向、单调时钟与表索引正确。Z3 另检查 CPU 和规则优先级模型。证明范围不覆盖内核、硬件、外部组件或整个 eBPF 指令序列。

@@ -204,17 +204,20 @@ pub fn send(
         },
         ipi6_ifindex: index,
     };
-    sendmsg(
+    let sent = sendmsg(
         socket.as_raw_fd(),
         &[IoSlice::new(packet)],
         &[ControlMessage::Ipv6PacketInfo(&info)],
         MsgFlags::empty(),
         Some(&address),
     )?;
+    if sent != packet.len() {
+        return Err(io::ErrorKind::WriteZero.into());
+    }
     Ok(())
 }
 
-// Each channel is a local, ordered record socket. Registration v1:
+// Each channel is a local, ordered record socket. Registration:
 // version, socket role, interface name. Data header in network byte order:
 // peer address, requested source, port, link address, hop limit, ingress ID.
 use crate::route::Routing;
@@ -229,14 +232,23 @@ const LIMIT: usize = HEADER + 65535;
 #[derive(serde::Deserialize, Clone, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
+    #[serde(default = "default_probe_timeout")]
+    pub probe_timeout_ms: u32,
     pub enabled: bool,
     pub socket: String,
     pub socket_context: String,
     pub ipv4_service: String,
     pub ipv6_service: String,
 }
+fn default_probe_timeout() -> u32 {
+    crate::policy::packaged(&["routing", "relay_io", "probe_timeout_ms"])
+}
 impl Settings {
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.probe_timeout_ms > 0,
+            "probe_timeout_ms must be positive"
+        );
         for name in [&self.socket, &self.ipv4_service, &self.ipv6_service] {
             ensure!(
                 !name.is_empty()
@@ -303,7 +315,7 @@ pub fn start(r: &Routing, interval: Duration) -> Result<()> {
                 let mut request = [0u8; 18];
                 let n = recv(peer.as_raw_fd(), &mut request, MsgFlags::MSG_TRUNC)?;
                 ensure!(
-                    (3..18).contains(&n) && request[0] == 1,
+                    (3..18).contains(&n) && crate::rules::relay_version(request[0], request[1]),
                     "invalid registration"
                 );
                 let kind = request[1];
@@ -339,16 +351,25 @@ pub fn start(r: &Routing, interval: Duration) -> Result<()> {
                 };
                 socket.set_nonblocking(true)?;
                 peer.set_nonblocking(true)?;
-                peer.send(&[1])?;
-                Ok((kind, index, socket, device.clone()))
+                let confirm = request[0] == 2;
+                if confirm {
+                    let mut hello = [2; 5];
+                    hello[1..].copy_from_slice(&settings.probe_timeout_ms.to_be_bytes());
+                    peer.send(&hello)?;
+                } else {
+                    peer.send(&[1])?;
+                }
+                Ok((kind, index, socket, device.clone(), confirm))
             };
             match register() {
-                Ok((kind, index, sock, name)) => {
-                    eprintln!("relay I/O registered role={kind} ifindex={index}");
+                Ok((kind, index, sock, name, confirm)) => {
+                    info!("relay I/O registered role={kind} ifindex={index}");
                     let _ = std::thread::Builder::new()
                         .name(format!("relay-{kind}"))
                         .spawn(move || {
-                            if let Err(e) = exchange(peer, sock, kind, index, &name, interval) {
+                            if let Err(e) =
+                                exchange(peer, sock, kind, index, &name, interval, confirm)
+                            {
                                 eprintln!("relay channel {kind}: {e:#}");
                             }
                         });
@@ -365,6 +386,7 @@ fn exchange(
     index: u32,
     name: &str,
     interval: Duration,
+    confirm: bool,
 ) -> Result<()> {
     let mut record = vec![0u8; LIMIT];
     let mut control = nix::cmsg_space!(libc::in6_pktinfo, libc::c_int);
@@ -383,7 +405,8 @@ fn exchange(
             );
             checked = std::time::Instant::now();
         }
-        if let Err(e) = poll(&mut fds, timeout) {
+        let watched = if confirm { &mut fds[..1] } else { &mut fds[..] };
+        if let Err(e) = poll(watched, timeout) {
             if e == nix::errno::Errno::EINTR {
                 continue;
             }
@@ -410,7 +433,10 @@ fn exchange(
                 3..=6
                     if (kind == 3 && matches!(port, 546 | 547))
                         || (kind == 4 && matches!(data[0], 133 | 134))
-                        || (kind == 6 && data[0] == 128 && data.len() == 8) =>
+                        || (kind == 6
+                            && port == libc::IPPROTO_ICMPV6 as u16
+                            && data.len() == 8
+                            && data[..2] == [128, 0]) =>
                 {
                     let dst = Ipv6Addr::from(<[u8; 16]>::try_from(&record[..16])?);
                     let src = Ipv6Addr::from(<[u8; 16]>::try_from(&record[16..32])?);
@@ -418,9 +444,23 @@ fn exchange(
                 }
                 _ => anyhow::bail!("invalid control message for role {kind}"),
             };
-            if let Err(e) = tx {
+            if confirm {
+                // Reply only after sendmsg returns. The sole in-flight probe
+                // holds a temporary /128 route until it gets this status.
+                let errno = tx
+                    .as_ref()
+                    .err()
+                    .and_then(io::Error::raw_os_error)
+                    .unwrap_or(libc::EIO);
+                let status = crate::rules::send_status(tx.is_ok(), errno);
+                peer.send(&status.to_be_bytes())
+                    .context("acknowledge probe")?;
+            } else if let Err(e) = tx {
                 eprintln!("relay send role {kind}: {e}");
             }
+        }
+        if confirm {
+            continue;
         }
         if fds[1]
             .revents()

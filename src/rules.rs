@@ -94,6 +94,27 @@ verus! {
         if selector_ok {selected} else {live}
     }
 
+    // Model a single in-flight probe on a fresh ordered channel. The
+    // sender produces a status only after sendmsg. A cancelled channel
+    // is discarded before another request. External I/O is assumed to
+    // preserve records, and route cleanup itself is assumed to succeed.
+    pub fn probe_lifetime(finished:bool, sent:bool, errno:i32,
+                          delivered:bool, cancelled:bool) -> (s:(bool,bool,bool))
+        ensures
+            s.0 == (!cancelled && !(finished && delivered)),
+            s.1 == (!cancelled && finished && delivered && sent),
+            s.2 == !cancelled,
+            !finished && !cancelled ==> s.0 && !s.1,
+            cancelled ==> !s.0 && !s.1 && !s.2,
+            s.1 ==> !s.0,
+    {
+        // (route retained, success reported, socket reusable)
+        if cancelled { return (false,false,false); }
+        if !finished || !delivered { return (true,false,true); }
+        let status=send_status(sent,errno);
+        (false,status == 0,true)
+    }
+
     pub fn slot(old: u32, last: u64, candidate: u32, now: u64, idle: u64)
         -> (s: (u32,u64))
         requires now > 0,
@@ -154,6 +175,19 @@ verus! {
 }
 
 verus! {
+    // v1 is the original asynchronous protocol. Only v2 probe sockets
+    // may receive a completion record after the underlying sendmsg.
+    pub fn relay_version(version:u8,role:u8) -> (valid:bool)
+        ensures valid == (version == 1 || (version == 2 && role == 6)),
+    {
+        version == 1 || (version == 2 && role == 6)
+    }
+    pub fn send_status(sent:bool,errno:i32) -> (status:i32)
+        ensures (status == 0) == sent && status >= 0 &&
+                (sent || errno <= 0 || status == errno),
+    {
+        if sent { 0 } else if errno > 0 { errno } else { 5 } // EIO
+    }
     pub fn control_role(kind:u32, v4:bool, v6:bool, upstream:bool) -> (ok:bool)
         ensures ok == ((v4 && (kind == 1 || (kind == 2 && upstream)))
                      || (v6 && 3 <= kind && kind <= 6)),

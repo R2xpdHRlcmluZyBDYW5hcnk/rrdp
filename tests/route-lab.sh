@@ -34,7 +34,7 @@ ip tuntap add mode tun dev alt0
 ip link set alt0 up
 ip tuntap add mode tun dev other0
 ip link set other0 up
-sed -e '/^\[irq\]/,/^\[flow\]/s/^enabled = true/enabled = false/' \
+sed -e 's/^log_level = .*/log_level = "info"/' -e '/^\[irq\]/,/^\[flow\]/s/^enabled = true/enabled = false/' \
     -e 's/eth0/eth2/g;s/^interval_ms = .*/interval_ms = 200/;s/^report_samples = .*/report_samples = 1/' \
     -e 's/^update = true/update = false/;s/masquerade\(.\) = false/masquerade\1 = true/' \
     -e '/^rules = \[$/,/^\]/d' \

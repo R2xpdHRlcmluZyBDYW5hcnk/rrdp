@@ -711,7 +711,7 @@ impl Runtime {
             } else {
                 self.fast.refresh(r, &now, self.geo.database())?;
                 self.snapshot = now;
-                eprintln!("Routing snapshot refreshed");
+                info!("Routing snapshot refreshed");
             }
         }
         self.geo

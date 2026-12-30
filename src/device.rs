@@ -237,7 +237,7 @@ impl Journal {
                     entry.4 = dst;
                 }
                 self.save()?;
-                eprintln!("MOVE {} IRQ {} CPU{} -> CPU{}", b.dev, b.irq, b.cpu, dst);
+                info!("MOVE {} IRQ {} CPU{} -> CPU{}", b.dev, b.irq, b.cpu, dst);
                 return Ok(());
             }
             sleep(Duration::from_millis(cfg.verify_interval_ms));
@@ -255,7 +255,7 @@ pub fn restore() -> Result<()> {
         let attempt = || -> Result<()> {
             let p = rps_file(&d, &q);
             if index(&d).ok() != Some(i) || !zero(&read(&p)?) {
-                eprintln!("SKIP changed RPS {d}/{q}");
+                info!("SKIP changed RPS {d}/{q}");
                 return Ok(());
             }
             write(&p, &old)?;
@@ -270,7 +270,7 @@ pub fn restore() -> Result<()> {
         let attempt = || -> Result<()> {
             let p = irq_file(n);
             if index(&d).ok() != Some(i) || action(n).ok().as_ref() != Some(&d) {
-                eprintln!("SKIP changed IRQ {n}");
+                info!("SKIP changed IRQ {n}");
                 return Ok(());
             }
             let cur = read(&p)?;
@@ -278,7 +278,7 @@ pub fn restore() -> Result<()> {
                 return Ok(());
             }
             if cur != dst.to_string() && cur != prev.to_string() {
-                eprintln!("SKIP external IRQ {n}");
+                info!("SKIP external IRQ {n}");
                 return Ok(());
             }
             write(&p, &old)?;
@@ -291,6 +291,6 @@ pub fn restore() -> Result<()> {
     }
     ensure!(failures.is_empty(), "incomplete restore: {failures:?}");
     fs::remove_file(STATE)?;
-    eprintln!("RESTORED managed settings");
+    info!("RESTORED managed settings");
     Ok(())
 }

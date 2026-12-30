@@ -407,8 +407,8 @@ impl Fast {
             std::iter::once((&r.lan, 0)).chain(r.outputs.values().map(|o| (&o.interface, o.id)))
         {
             match s.ports.get(&id) {
-                None => eprintln!("TCX waiting for {name} port={id}"),
-                Some(port) if port[8] & 16 != 0 => eprintln!("TCX down {name} port={id}"),
+                None => info!("TCX waiting for {name} port={id}"),
+                Some(port) if port[8] & 16 != 0 => info!("TCX down {name} port={id}"),
                 _ => {}
             }
         }
@@ -466,7 +466,7 @@ impl Fast {
                     return Err(e);
                 }
                 self.devices.insert(dev, links);
-                eprintln!("TCX attached ifindex={dev} port={id}");
+                info!("TCX attached ifindex={dev} port={id}");
             }
         }
         Ok(())
@@ -487,8 +487,8 @@ impl Fast {
             }
         }
         let [tx, nat, deny, invalid, miss, mtu, error, related, clamp4, clamp6, ptb] = total;
-        eprintln!("TCX tx={tx} nat={nat} deny={deny} invalid={invalid} miss={miss} mtu={mtu} error={error} related={related}");
-        eprintln!("PMTU clamp4={clamp4} clamp6={clamp6} ptb={ptb}");
+        info!("TCX tx={tx} nat={nat} deny={deny} invalid={invalid} miss={miss} mtu={mtu} error={error} related={related}");
+        info!("PMTU clamp4={clamp4} clamp6={clamp6} ptb={ptb}");
         Ok(())
     }
 }
@@ -559,6 +559,6 @@ pub fn guard(iface: &str, r: &Routing) -> Result<()> {
             return Err(e.context("pin guard on bpffs"));
         }
     }
-    println!("WAN guard attached on {iface}");
+    info!("WAN guard attached on {iface}");
     Ok(())
 }

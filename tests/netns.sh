@@ -16,7 +16,7 @@ ip link set rf-a up
 ip link set rf-b up
 ip addr add 192.0.2.2/24 dev rf-a
 rustc --edition 2021 tests/support/tcx.rs -o /run/tcx
-sed -e '/^\[irq\]/,/^\[flow\]/s/^enabled = true/enabled = false/' \
+sed -e 's/^log_level = .*/log_level = "info"/' -e '/^\[irq\]/,/^\[flow\]/s/^enabled = true/enabled = false/' \
     -e 's/^interfaces = .*/interfaces = ["rf-a"]/' \
     -e 's/^interval_ms = .*/interval_ms = 100/' \
     -e '/^\[routing\]/,$s/^enabled = true/enabled = false/' \

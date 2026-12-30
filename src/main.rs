@@ -1,3 +1,14 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static INFO: AtomicBool = AtomicBool::new(false);
+macro_rules! info {
+    ($($args:tt)*) => {{
+        if crate::INFO.load(std::sync::atomic::Ordering::Relaxed) {
+            eprintln!($($args)*);
+        }
+    }};
+}
+
 mod device;
 mod endpoint;
 mod fast;
@@ -43,7 +54,7 @@ fn monitor(cfg: &Config, mode: &str) -> Result<()> {
     if mode != "run" {
         dev.validate(false)?;
     }
-    eprintln!(
+    info!(
         "CPUs {pool:?}, ports {:?}, IRQ {:?}, XDP {:?}",
         dev.ports, dev.irqs, dev.queues
     );
@@ -63,7 +74,7 @@ fn monitor(cfg: &Config, mode: &str) -> Result<()> {
     let load = current.busy(&prev, &pool);
     ensure!(!load.is_empty(), "no valid CPU sample");
     let picks = choices(&load, &cfg.flow)?;
-    eprintln!(
+    info!(
         "busy (basis points) {load:?}, new slot weights {:?}",
         summary(&picks)
     );
@@ -95,7 +106,7 @@ fn monitor(cfg: &Config, mode: &str) -> Result<()> {
     let start = Instant::now();
     let mut decision = Decision::default();
     let mut n = 0u64;
-    eprintln!("READY effective CPUs {pool:?}, mode {:?}", cfg.flow.mode);
+    info!("READY effective CPUs {pool:?}, mode {:?}", cfg.flow.mode);
     loop {
         if let Some(state) = routing.as_mut() {
             state.poll(&cfg.routing, n % cfg.monitor.report_samples == 0)?;
@@ -105,7 +116,7 @@ fn monitor(cfg: &Config, mode: &str) -> Result<()> {
         let links = (|| -> Result<Links> {
             let scan = Devices::scan(cfg)?;
             if scan != dev {
-                eprintln!("CPU steering ports {:?}, IRQ {:?}", scan.ports, scan.irqs);
+                info!("CPU steering ports {:?}, IRQ {:?}", scan.ports, scan.irqs);
                 dev = scan;
                 journal.forget_removed(&dev);
                 decision = Decision::default();
@@ -133,7 +144,7 @@ fn monitor(cfg: &Config, mode: &str) -> Result<()> {
             }
             if n % cfg.monitor.report_samples == 0 {
                 let s = x.stats()?;
-                eprintln!("STATS {s:?} busy_bp={busy:?}");
+                info!("STATS {s:?} busy_bp={busy:?}");
                 ensure!(s.redirect_failed == 0, "CPUMAP redirect lookup failure");
             }
         }
@@ -171,6 +182,7 @@ fn main() -> Result<()> {
         [cmd, iface, path] if cmd == "guard" => {
             kernel()?;
             let cfg = Config::parse(&fs::read_to_string(path)?)?;
+            INFO.store(cfg.monitor.log_level == LogLevel::Info, Ordering::Relaxed);
             fast::guard(iface, &cfg.routing)
         }
         [cmd, iface] if cmd == "unguard" => fast::unguard(iface),
@@ -189,6 +201,10 @@ fn main() -> Result<()> {
             ) =>
         {
             let cfg = Config::parse(&fs::read_to_string(path).context("read configuration")?)?;
+            INFO.store(
+                cmd != "run" || cfg.monitor.log_level == LogLevel::Info,
+                Ordering::Relaxed,
+            );
             if cmd == "plan" {
                 print!("{}", route::plan(&cfg.routing)?);
                 return Ok(());

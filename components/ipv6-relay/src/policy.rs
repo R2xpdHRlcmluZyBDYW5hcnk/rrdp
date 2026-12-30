@@ -152,3 +152,19 @@ pub fn network_address(address: u128, bits: u8) -> u128 {
 pub fn control_frame(received: usize, header: usize, capacity: usize) -> bool {
     received >= header && received <= capacity
 }
+
+// A complete, nonnegative status is either success or a send errno.
+// No short read, EOF or truncated oversized record can mean success.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures
+        (result == Some(0)) == (length == 4 && status == 0),
+        result.is_some() == (length == 4 && status >= 0),
+        result.is_some() ==> result.unwrap() == status,
+))]
+pub fn probe_status(length: usize, status: i32) -> Option<i32> {
+    if length == 4 && status >= 0 {
+        Some(status)
+    } else {
+        None
+    }
+}

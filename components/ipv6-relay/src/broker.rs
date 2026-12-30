@@ -20,14 +20,28 @@ pub fn connect(device: &str, role: u8) -> io::Result<Socket> {
         ));
     }
     peer.set_read_timeout(Some(Duration::from_secs(5)))?;
-    let mut request = vec![1, role];
+    let version = if role == 6 { 2 } else { 1 };
+    let mut request = vec![version, role];
     request.extend_from_slice(device.as_bytes());
     peer.send(&request)?;
-    let mut ack = [0];
-    if recv(peer.as_raw_fd(), &mut ack, MsgFlags::MSG_TRUNC)? != 1 || ack[0] != 1 {
-        return Err(io::Error::other("control registration failed"));
+    let mut ack = [0; 5];
+    let len = recv(peer.as_raw_fd(), &mut ack, MsgFlags::MSG_TRUNC)?;
+    if version == 2 {
+        let millis = u32::from_be_bytes(ack[1..].try_into().unwrap());
+        if len != 5 || ack[0] != 2 || millis == 0 {
+            return Err(io::Error::other(
+                "probe completion requires router-route >= 0.2.3",
+            ));
+        }
+        let timeout = Some(Duration::from_millis(millis.into()));
+        peer.set_read_timeout(timeout)?;
+        peer.set_write_timeout(timeout)?;
+    } else {
+        if len != 1 || ack[0] != 1 {
+            return Err(io::Error::other("control registration failed"));
+        }
+        peer.set_nonblocking(true)?;
     }
-    peer.set_nonblocking(true)?;
     Ok(peer)
 }
 
@@ -50,6 +64,21 @@ pub fn transmit(peer: &Socket, addr: &[u8], src: &[u8], port: u16, data: &[u8]) 
     frame[16..16 + src.len()].copy_from_slice(src);
     frame[32..34].copy_from_slice(&port.to_be_bytes());
     frame.extend_from_slice(data);
-    peer.send(&frame)?;
+    if peer.send(&frame)? != frame.len() {
+        return Err(io::ErrorKind::WriteZero.into());
+    }
     Ok(())
+}
+
+// A single outstanding request per dedicated probe socket. A malformed
+// record, EOF or timeout invalidates the socket, even if a reply arrives later.
+pub fn completion(peer: &Socket) -> io::Result<i32> {
+    let mut record = [0; 4];
+    let len = recv(peer.as_raw_fd(), &mut record, MsgFlags::MSG_TRUNC)?;
+    crate::policy::probe_status(len, i32::from_be_bytes(record)).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "missing or invalid probe status",
+        )
+    })
 }

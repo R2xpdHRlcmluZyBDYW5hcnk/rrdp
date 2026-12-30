@@ -717,23 +717,18 @@ impl Daemon {
                 .probe_from_link_local
                 .then(|| peer.link_local())
                 .flatten();
-            let echo = [128, 0, 0, 0, 0, 0, 0, 0];
-            let socket = &peer.listeners.as_ref().expect("active peer").probe;
-            if let Err(err) = sockets::send(
-                socket,
+            let result = peer.listeners.as_ref().expect("active peer").send_probe(
+                &peer.link.name,
                 probe.index,
                 source,
                 probe.address,
-                libc::IPPROTO_ICMPV6 as u16,
-                &echo,
-            ) {
-                debug!("probe {}%{}: {err}", probe.address, peer.link.name);
-            }
+            );
+            // Remove the exact route on every completion, including timeout.
             if let Err(err) = self.kernel.route(probe, PROBE_METRIC, false) {
-                debug!(
-                    "remove probe route {}%{}: {err}",
-                    probe.address, peer.link.name
-                );
+                error!("remove probe route on {}: {err}", peer.link.name);
+            }
+            if let Err(err) = result {
+                error!("IPv6 neighbor probe on {}: {err}", peer.link.name);
             }
         }
     }

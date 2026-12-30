@@ -1,6 +1,8 @@
 # Runtime configuration. CPU lists are constrained by the effective affinity.
 # auto 使用服务进程的全部有效在线 CPU。可用 "4-6" 或 "4,6,7" 再缩小范围。
 [monitor]
+# error or info. The latter includes counters and device events.
+log_level = "error"
 cpus = "auto"
 interval_ms = 3000
 report_samples = 10
@@ -108,6 +110,8 @@ nat_port_max = 65535
 nat_attempts = 16
 
 [routing.relay_io]
+# Maximum time for the delegated IPv6 probe send acknowledgement.
+probe_timeout_ms = 250
 enabled = false
 socket = "router-route.control"
 socket_context = ""

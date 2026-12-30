@@ -17,10 +17,47 @@ pub struct Listeners {
     pub dhcp: Socket,
     pub router: Socket,
     pub capture: Socket,
-    pub probe: Socket,
+    probe: std::cell::RefCell<Option<Socket>>,
 }
 
 impl Listeners {
+    // The daemon owns the probe route for the whole call. This is a
+    // synchronous send completion, not a wait for the remote echo reply.
+    pub fn send_probe(
+        &self,
+        name: &str,
+        index: u32,
+        source: Option<Ipv6Addr>,
+        target: Ipv6Addr,
+    ) -> io::Result<()> {
+        let mut channel = self.probe.borrow_mut();
+        if channel.is_none() {
+            *channel = Some(crate::broker::connect(name, 6)?);
+        }
+        let peer = channel.as_ref().expect("registered probe socket");
+        let echo = [128, 0, 0, 0, 0, 0, 0, 0];
+        let sent = send(
+            peer,
+            index,
+            source,
+            target,
+            libc::IPPROTO_ICMPV6 as u16,
+            &echo,
+        );
+        if !crate::broker::enabled() {
+            return sent;
+        }
+        match sent.and_then(|()| crate::broker::completion(peer)) {
+            Ok(0) => Ok(()),
+            Ok(errno) => Err(io::Error::from_raw_os_error(errno)),
+            Err(error) => {
+                // Never let a late completion release another probe's route.
+                *channel = None;
+                Err(error)
+            }
+        }
+    }
+
     pub fn open(name: &str, index: u32, upstream: bool, generation: u64) -> anyhow::Result<Self> {
         use anyhow::Context;
         if crate::broker::enabled() {
@@ -30,7 +67,7 @@ impl Listeners {
                 dhcp: connect(name, 3)?,
                 router: connect(name, 4)?,
                 capture: connect(name, 5)?,
-                probe: connect(name, 6)?,
+                probe: std::cell::RefCell::new(Some(connect(name, 6)?)),
             });
         }
         let dhcp = dhcp_socket(name, index).context("DHCPv6 socket")?;
@@ -42,7 +79,7 @@ impl Listeners {
             dhcp,
             router,
             capture,
-            probe,
+            probe: std::cell::RefCell::new(Some(probe)),
         })
     }
 }

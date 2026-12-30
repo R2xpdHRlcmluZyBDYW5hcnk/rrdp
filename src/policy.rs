@@ -20,6 +20,8 @@ pub struct Config {
 #[derive(Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Monitor {
+    #[serde(default = "default_log_level")]
+    pub log_level: LogLevel,
     pub cpus: String,
     pub interval_ms: u64,
     pub report_samples: u64,
@@ -60,6 +62,26 @@ pub enum Mode {
 pub enum Key {
     FiveTuple,
     Endpoints,
+}
+
+#[derive(Deserialize, Debug, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum LogLevel {
+    Error,
+    Info,
+}
+
+pub fn packaged<T: serde::de::DeserializeOwned>(keys: &[&str]) -> T {
+    let defaults = toml::from_str::<toml::Value>(TEMPLATE).expect("packaged configuration");
+    keys.iter()
+        .fold(&defaults, |t, k| &t[*k])
+        .clone()
+        .try_into()
+        .expect("packaged setting")
+}
+
+fn default_log_level() -> LogLevel {
+    packaged(&["monitor", "log_level"])
 }
 
 pub fn list(s: &str) -> Result<Set> {

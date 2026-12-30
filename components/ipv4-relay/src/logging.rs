@@ -5,16 +5,19 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use log::{Level, LevelFilter, Log, Metadata, Record};
 
-pub const DEFAULT_LEVEL: u8 = 4;
+pub fn default_level() -> u8 {
+    let template: serde_json::Value = serde_json::from_str(include_str!("../config.json.example"))
+        .expect("packaged relay configuration");
+    serde_json::from_value(template["global"]["log_level"].clone()).expect("packaged log_level")
+}
 static LOGGER: Logger = Logger {
-    level: AtomicU8::new(DEFAULT_LEVEL),
+    level: AtomicU8::new(0),
     socket: OnceLock::new(),
 };
 
 pub fn init(foreground: bool) {
-    if foreground {
-        eprintln!("Logging to stderr");
-    } else {
+    LOGGER.level.store(default_level(), Ordering::Relaxed);
+    if !foreground {
         let connect = || {
             let socket = UnixDatagram::unbound()?;
             socket.connect("/dev/log")?;
@@ -35,7 +38,7 @@ pub fn init(foreground: bool) {
 pub fn set_level(level: i64) {
     let level = (level & 7) as u8;
     LOGGER.level.store(level, Ordering::Relaxed);
-    eprintln!("Log level set to {level}");
+    log::info!("Log level set to {level}");
 }
 
 struct Logger {

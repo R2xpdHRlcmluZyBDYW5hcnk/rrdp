@@ -10,6 +10,22 @@ pub struct Listeners {
     pub probe: Socket,
 }
 impl Listeners {
+    pub fn send_probe(
+        &self,
+        _: &str,
+        index: u32,
+        source: Option<Ipv6Addr>,
+        target: Ipv6Addr,
+    ) -> io::Result<()> {
+        send(
+            &self.probe,
+            index,
+            source,
+            target,
+            58,
+            &[128, 0, 0, 0, 0, 0, 0, 0],
+        )
+    }
     pub fn open(_: &str, id: u32, _: bool, generation: u64) -> anyhow::Result<Self> {
         platform::bind(id)?;
         Ok(Self {
