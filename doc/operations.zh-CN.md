@@ -4,7 +4,7 @@
 
 ## 安装准备
 
-发行包面向支持 BPF、TCX、bpffs 和 cgroup v2 的 Linux 6.12 及以上版本。处理器须为 ARM64 或支持 x86-64-v3。先对照 `SHA256SUMS` 校验安装包。在 ARM64 上可用 `apt install ./rrdp_0.3.4-1_arm64.deb` 或 `dnf install ./rrdp-0.3.4-1.arm64.rpm` 安装。首次安装后需要手动启用服务。升级保留已修改的配置，不会自动重启旧进程。
+发行包面向支持 BPF、TCX、bpffs 和 cgroup v2 的 Linux 6.12 及以上版本。处理器须为 ARM64 或支持 x86-64-v3。先对照 `SHA256SUMS` 校验安装包。在 ARM64 上可用 `apt install ./rrdp_0.3.5-1_arm64.deb` 或 `dnf install ./rrdp-0.3.5-1.arm64.rpm` 安装。首次安装后需要手动启用服务。升级保留已修改的配置，不会自动重启旧进程。
 
 主服务使用专用账户 `rrdp` 和 `NoNewPrivileges=yes`，保留网络、BPF、性能监测及访问 IRQ 文件所需的 Linux capabilities。安装时创建账户、`/etc/rrdp` 和 `/var/lib/rrdp`。配置文件属主和属组为 `root:rrdp`，权限为 `0640`。已有 GeoIP 数据库需要允许服务账户读取。随包文档和样例位于 `/usr/share/doc/rrdp`。
 
@@ -48,6 +48,8 @@ AF_PACKET 开机准备需要提前提供 `tun`、`sch_ingress`、`cls_matchall` 
 ## 启动服务
 
 `rrdp.service` 在 `network-pre.target` 之前运行 `rrdp serve /etc/rrdp/config.toml`。启动前应停止冲突的路由服务及 irqbalance。存在早期规则时，主进程先安装 WAN 防护，再通知 systemd 可以开始配置网络。此时转发可能尚未就绪。`systemctl enable rrdp.service` 设置下次开机启动，准备完毕后也可用 `systemctl start rrdp.service` 启动。通过 `journalctl -u rrdp.service -b` 查看日志，核对地址、DHCP 租约、默认路由、DNS 及双栈连通性。DPDK 会先报告 `DPDK ports ready`，随后报告 `READY DPDK`。
+
+内核模式配置了早期防火墙规则时，主服务等待 WAN 接口出现，固定收发两个 TCX 链接后才向 systemd 报告就绪。进程退出后防护仍然保留。更换 WAN 时，服务检测到新接口后会重新挂载，挂载前应保持新接口停用。需要稳定分流时，可设置 `flow.mode = "rps"` 和 `rps_adaptive = false`。开启自适应后，只有采样间隔内接口编号和收包计数均未变化，才会考虑调整核心集合。采样结束到写入之间到达的报文仍有乱序的可能。
 
 <a id="changes"></a>
 

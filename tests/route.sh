@@ -140,7 +140,7 @@ sleep .2
 ip netns exec ns1 ping -Q 20 -c1 -W1 203.0.113.1 >/dev/null && exit 1
 wait "$second"
 source tests/state.sh
-if [[ -n "${RELAY4:-}" ]];then source tests/control.sh; fi
+if [[ -n "${RELAY4:-}" ]];then rpid=$pid; source tests/control.sh; fi
 nft list chain inet host forward | grep "counter packets 0 .*drop"
 kill "$tun"
 sleep .5
@@ -148,10 +148,12 @@ grep '^TCX ' /run/log | tail -1 | awk -F '[= ]' '$3>300 && $5>200 && $7>=6 && $1
 kill -KILL "$pid"
 wait "$pid" || :
 if [[ -n "${RELAY4:-}" ]];then
-    for worker in "$r4" "$r6";do
-        for attempt in {1..50};do kill -0 "$worker" 2>/dev/null || break; sleep .04;done
-        if kill -0 "$worker" 2>/dev/null || wait "$worker";then echo 'lost control channel did not stop worker for restart'; exit 1;fi
-    done
+    # Both relays retry the control socket in-process. Verify that
+    # the same workers survive the outage and re-register below.
+    sleep 2.5
+    kill -0 "$r4"
+    kill -0 "$r6"
+    test "$(registered_channels)" -eq 0
     echo 'control disconnect detected PASS'
 fi
 "$bin" restore
@@ -176,11 +178,8 @@ pid=$!
 for i in {1..200};do grep -q READY /run/secondlog && break; sleep .05; done
 grep READY /run/secondlog
 if [[ -n "${RELAY4:-}" ]];then
-    "$RELAY4" -f -c /run/relay.json >/run/retry4.log 2>&1 &
-    r4=$!
-    "$RELAY6" -f -c /run/relay.json >/run/retry6.log 2>&1 &
-    r6=$!
-    sleep .8
+    rpid=$pid
+    wait_for_channels
     test "$(grep -c 'I/O registered' /run/secondlog)" -ge 11
     echo 'control re-registration PASS'
 fi

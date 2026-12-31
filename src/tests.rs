@@ -288,3 +288,34 @@ fn interface_mss_limits() {
     let low = TEMPLATE.replace("maximum_ipv4 = 1500", "maximum_ipv4 = 1280");
     assert!(Config::parse(&low).is_ok());
 }
+
+#[test]
+fn tcp_ack_shortcut_and_reverse_authorization_match_tables() {
+    for k in 0..384 {
+        let state = k / 64;
+        let flags = k & 31;
+        if crate::decision::established_ack(state, flags) {
+            assert_eq!(
+                crate::rules::transition(
+                    state,
+                    k & 32 != 0,
+                    k & 2 != 0,
+                    k & 16 != 0,
+                    k & 1 != 0,
+                    k & 4 != 0
+                ),
+                state
+            );
+        }
+    }
+    for k in 0..32 {
+        let live = crate::decision::reply_live(
+            k & 1 != 0,
+            k & 2 != 0,
+            k & 4 != 0,
+            k & 8 != 0,
+            k & 16 != 0,
+        );
+        assert_eq!(live, crate::rules::permit(true, k == 15, false, false));
+    }
+}

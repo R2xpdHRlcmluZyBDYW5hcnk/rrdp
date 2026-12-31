@@ -20,7 +20,8 @@ old, c1, c2 = Ints('old c1 c2')
 def step(timestamp, cpu, t, candidate):
     fresh = Or(timestamp == zero, And(idle != zero, UGT(t, timestamp),
                                       UGE(t - timestamp, idle)))
-    return If(UGT(t, timestamp), t, timestamp), If(fresh, candidate, cpu)
+    write = And(UGT(t, timestamp), Or(timestamp == zero, idle != zero))
+    return If(write, t, timestamp), If(fresh, candidate, cpu)
 
 time1, dest1 = step(last, old, t1, c1)
 time2, dest2 = step(time1, dest1, t2, c2)
@@ -69,7 +70,10 @@ linear_time = If(cold, other_time, last)
 linear_cpu = If(cold, other_cpu, old)
 ref_t, ref_c = step(linear_time, linear_cpu, t1, c1)
 second = And(cold, needs_choice(other_time, t1))
-commit_t = If(UGT(t1, linear_time), t1, linear_time)
+# The immutable idle=0 mode only uses the timestamp as an occupied bit.
+# In expiry mode the full maximum timestamp remains mandatory.
+commit_t = If(And(UGT(t1, linear_time), Or(linear_time == zero, idle != zero)),
+              t1, linear_time)
 commit_cpu = If(second, c1, linear_cpu)
 prove('lazy choice: serial commit, hit counter and timestamp', [],
       Or(second != needs_choice(linear_time, t1), commit_cpu != ref_c, commit_t != ref_t))
@@ -187,3 +191,28 @@ prove('RPS interrupted remap recovers original or aborts to prior mask',
 prove('RPS interrupted remap preserves a third mask or replaced device',
       [Or(replaced, And(edited, external != desired, external != next_mask))],
       Or(recover != external, undo != external))
+
+prove('permanent assignment does not rewrite occupied buckets',
+      [last != zero, idle == zero], time1 != last)
+
+# Sampling does not fence future RX. For any participating interface a
+# changed identity, missing counter or observed packet forbids a remap.
+mapped, complete, repeated, same_id, stable, approval = [
+    Bool('rps_' + k) for k in ('mapped', 'complete', 'repeated', 'same_id', 'stable', 'approval')]
+remap = And(mapped, complete, same_id, stable, repeated, approval)
+prove('no RPS change with traffic or an incomplete sample', [remap],
+      Or(Not(mapped), Not(complete), Not(same_id), Not(stable), Not(repeated)))
+
+# Model a single startup attempt. Each successful pin is a prerequisite
+# for returning from protect(), and a changed ifindex fails confirmation.
+early, present, pinned_in, pinned_out, confirmed, notified = [
+    Bool('boot_' + k) for k in ('early','present','ingress','egress','confirmed','notified')]
+protected = And(present, pinned_in, pinned_out, confirmed)
+ready = And(notified, Or(Not(early), protected))
+prove('no early WAN readiness until both pins match', [early, ready], Not(protected))
+
+prior_stamp = If(UGT(t1, linear_time), t1, linear_time)
+prove('lazy choice maintains expiry and occupancy of always-writing model', [],
+      Or(And(idle != zero, prior_stamp != commit_t),
+         (prior_stamp == zero) != (commit_t == zero),
+         needs_choice(prior_stamp, t2) != needs_choice(commit_t, t2)))

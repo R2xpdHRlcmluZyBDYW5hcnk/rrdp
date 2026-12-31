@@ -5,9 +5,7 @@ use crate::{fast::Fast, rules};
 use anyhow::{ensure, Context, Result};
 use libbpf_sys::{BPF_EXIST, BPF_NOEXIST};
 include!("../../bpf/src/wire.rs");
-#[allow(unexpected_cfgs, dead_code)]
-#[path = "../../bpf/src/decision.rs"]
-mod decision;
+use crate::decision;
 #[path = "packet.rs"]
 mod packet;
 

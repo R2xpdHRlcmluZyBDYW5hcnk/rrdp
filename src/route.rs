@@ -693,6 +693,7 @@ pub fn check_cache(r: &Routing) -> Result<()> {
 }
 
 pub struct Runtime {
+    guard: Option<u32>,
     events: Option<std::os::fd::OwnedFd>,
     scanned: Instant,
     // An oversized pending snapshot must still count against the GeoIP
@@ -703,7 +704,11 @@ pub struct Runtime {
     geo: updates::State,
 }
 impl Runtime {
-    pub fn start(r: &Routing, interval: std::time::Duration) -> Result<Self> {
+    pub fn start(
+        r: &Routing,
+        interval: std::time::Duration,
+        mut guard: Option<u32>,
+    ) -> Result<Self> {
         // Optional administrator settings for other host services. TCX is independent.
         for (key, manage) in [
             ("ipv4/ip_forward", r.forward_ipv4),
@@ -726,10 +731,12 @@ impl Runtime {
                 None
             }
         };
+        fast::reconcile_guard(r, &mut guard)?;
         let snapshot = snapshot(r, None)?;
         let fast = fast::Fast::open(r, &snapshot, geo.database())?;
         crate::relay_io::start(r, interval)?;
         Ok(Self {
+            guard,
             events,
             scanned: Instant::now(),
             pending_base: None,
@@ -763,6 +770,7 @@ impl Runtime {
         Ok(())
     }
     fn refresh(&mut self, r: &Routing) -> Result<()> {
+        fast::reconcile_guard(r, &mut self.guard)?;
         let now = snapshot(r, Some(&self.snapshot))?;
         self.scanned = Instant::now();
         self.pending_base = None;
@@ -779,6 +787,7 @@ impl Runtime {
         Ok(())
     }
     pub fn poll(&mut self, r: &Routing, report: bool) -> Result<()> {
+        fast::reconcile_guard(r, &mut self.guard)?;
         // Service inodes and proxy neighbours may change without a route event.
         let age = self
             .scanned

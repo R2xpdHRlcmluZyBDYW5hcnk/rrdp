@@ -144,7 +144,9 @@ pub unsafe extern "C" fn router_route(ctx: *mut xdp_md) -> u32 {
             (*bucket).cpu = choice
         }
     }
-    if now > last {
+    // With expiry disabled the first timestamp is the occupancy marker.
+    // Do not dirty the bucket again for every packet of the same flow.
+    if now > last && (last == 0 || idle != 0) {
         (*bucket).last = now
     }
     let dst = (*bucket).cpu;

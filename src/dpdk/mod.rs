@@ -392,7 +392,7 @@ pub(crate) fn run(
             crate::notify_guard()?;
         }
         eprintln!("DPDK ports ready backend={backend:?}");
-        let mut rt = Runtime::start(r, cfg.delay())?;
+        let mut rt = Runtime::start(r, cfg.delay(), None)?;
         let indices = [r.index(&names[0])?, r.index(&names[1])?];
         ensure!(!rt.fast.retry_links, "host links not ready");
         let mut senders = Vec::new();

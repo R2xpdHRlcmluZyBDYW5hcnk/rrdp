@@ -26,7 +26,6 @@ map!(rr_filters, u32, Filter, 2, 1024);
 map!(rr_tcp, u32, u32, 2, 384);
 map!(rr_udp, u32, u32, 2, 4);
 map!(rr_echo, u32, u32, 2, 8);
-map!(rr_live, u32, u32, 2, 32);
 map!(rr_rpf, u32, u32, 2, 4);
 map!(rr_permit, u32, u32, 2, 16);
 map!(rr_iface, u32, u32, 2, 1024);
@@ -378,6 +377,11 @@ unsafe fn step(p: &Packet, state: u32, inbound: u32) -> u32 {
     if p.key.proto != 6 || p.cfg.strict == 0 {
         return 3;
     }
+    // decode() retains SYN, ACK, FIN and RST. A plain ACK in either
+    // direction preserves an established session, including data + PSH.
+    if decision::established_ack(state, p.flags) {
+        return state;
+    }
     number(&rr_tcp, state * 64 + (p.reply ^ inbound) * 32 + p.flags)
 }
 #[inline(always)]
@@ -541,12 +545,15 @@ unsafe extern "C" fn track(p: *mut Packet) -> i32 {
         return -2;
     }
     if p.reply != 0 {
-        let bits = (gen == (*f).generation) as u32
-            + 2 * ((*f).xport == p.key.dport as u32) as u32
-            + 4 * same((*f).xip, p.key.dst) as u32
-            + 8 * ((*f).out == p.input) as u32
-            + 16 * ((*f).expires <= p.now) as u32;
-        if number(&rr_permit, 8 + 4 * number(&rr_live, bits)) == 0 {
+        // The reverse index is only a hint. Check all five conditions
+        // directly instead of consulting two immutable truth tables.
+        if !decision::reply_live(
+            gen == (*f).generation,
+            (*f).xport == p.key.dport as u32,
+            same((*f).xip, p.key.dst),
+            (*f).out == p.input,
+            (*f).expires <= p.now,
+        ) {
             return -2;
         }
     }

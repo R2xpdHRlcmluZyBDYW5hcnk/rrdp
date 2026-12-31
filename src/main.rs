@@ -10,6 +10,11 @@ macro_rules! info {
 }
 
 mod adaptive;
+// The shared BPF crate declares its own fast and router features.
+#[cfg(any(test, feature = "dpdk"))]
+#[allow(unexpected_cfgs, dead_code)]
+#[path = "../bpf/src/decision.rs"]
+mod decision;
 mod device;
 #[cfg(feature = "dpdk")]
 mod dpdk;
@@ -66,8 +71,8 @@ fn notify_service(message: &[u8]) -> Result<()> {
 fn monitor(cfg: &mut Config, mode: &str, reload: Option<&reload::Server>) -> Result<()> {
     kernel()?;
     let service = mode == "serve";
-    let mut guard = if service {
-        let guard = fast::protect(&cfg.routing)?;
+    let guard = if service {
+        let guard = fast::kernel_guard(&cfg.routing)?;
         notify_guard()?;
         guard
     } else {
@@ -77,6 +82,7 @@ fn monitor(cfg: &mut Config, mode: &str, reload: Option<&reload::Server>) -> Res
     let pool = cfg.cpus()?;
     let xdp_enabled = cfg.flow.enabled && cfg.flow.mode != Mode::Rps;
     let rps = (cfg.flow.enabled && cfg.flow.mode == Mode::Rps).then(|| device::rps_mask(&pool));
+    let mut quiet = adaptive::RxQuiet::default();
     let mut adaptive = (rps.is_some() && cfg.flow.rps_adaptive)
         .then(|| adaptive::Adaptive::detect(&pool, cfg.flow.rps_cooldown_ms));
     let mut dev = match Devices::scan(cfg) {
@@ -143,7 +149,7 @@ fn monitor(cfg: &mut Config, mode: &str, reload: Option<&reload::Server>) -> Res
         eprintln!("RPS activation deferred: {e:#}");
     }
     let mut routing = if cfg.routing.enabled {
-        Some(route::Runtime::start(&cfg.routing, cfg.delay())?)
+        Some(route::Runtime::start(&cfg.routing, cfg.delay(), guard)?)
     } else {
         None
     };
@@ -157,11 +163,6 @@ fn monitor(cfg: &mut Config, mode: &str, reload: Option<&reload::Server>) -> Res
     loop {
         if let Some(server) = reload {
             server.poll(cfg, routing.as_mut());
-        }
-        if let Some(index) = guard {
-            if cfg.routing.index(&cfg.routing.wan)? != index {
-                guard = fast::protect(&cfg.routing)?;
-            }
         }
         if let Some(state) = routing.as_mut() {
             state.poll(&cfg.routing, n % cfg.monitor.report_samples == 0)?;
@@ -229,6 +230,9 @@ fn monitor(cfg: &mut Config, mode: &str, reload: Option<&reload::Server>) -> Res
         }
         if let Some(planner) = &mut adaptive {
             if !rps_ready {
+                quiet = adaptive::RxQuiet::default();
+                planner.reset_samples();
+            } else if !quiet.sample(&dev.ports) {
                 planner.reset_samples();
             } else if let Some(selection) = planner.observe(&busy, start.elapsed()) {
                 ensure!(cfg.cpus()? == pool, "CPU set changed during RPS selection");

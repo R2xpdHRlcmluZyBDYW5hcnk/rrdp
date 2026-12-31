@@ -47,6 +47,7 @@ else
     r6=$!
 fi
 wait_for_channels() {
+    local i pid
     for i in {1..140}; do
         for pid in "$rpid" "$r4" "$r6"; do kill -0 "$pid"; done
         if [[ $(registered_channels) == 11 ]]; then return 0; fi

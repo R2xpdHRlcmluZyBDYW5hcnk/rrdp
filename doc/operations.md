@@ -4,7 +4,7 @@
 
 ## Before installation
 
-The packages target Linux 6.12 or newer with BPF, TCX, bpffs and cgroup v2. The CPU must support ARM64 or x86-64-v3. Install the matching package with `apt install ./rrdp_0.3.4-1_arm64.deb` or `dnf install ./rrdp-0.3.4-1.arm64.rpm` on ARM64. Verify the checksum against `SHA256SUMS` first. A new installation leaves activation to the administrator. Upgrades preserve edited configuration and do not automatically restart the old daemon.
+The packages target Linux 6.12 or newer with BPF, TCX, bpffs and cgroup v2. The CPU must support ARM64 or x86-64-v3. Install the matching package with `apt install ./rrdp_0.3.5-1_arm64.deb` or `dnf install ./rrdp-0.3.5-1.arm64.rpm` on ARM64. Verify the checksum against `SHA256SUMS` first. A new installation leaves activation to the administrator. Upgrades preserve edited configuration and do not automatically restart the old daemon.
 
 The service runs as `rrdp` with `NoNewPrivileges=yes` and capabilities for networking, BPF, performance monitoring and access to IRQ files. The installer creates the account, `/etc/rrdp` and `/var/lib/rrdp`. Keep configuration files owned by `root:rrdp` with mode `0640`. Check the service can read any existing GeoIP database. Packaged examples and guides are in `/usr/share/doc/rrdp`.
 
@@ -48,6 +48,8 @@ For AF_PACKET boot preparation, make `tun`, `sch_ingress`, `cls_matchall` and `a
 ## Starting the service
 
 `rrdp.service` runs `rrdp serve /etc/rrdp/config.toml` before `network-pre.target`. Stop conflicting routing services or irqbalance before activation. When early rules exist, the main process installs WAN protection before notifying systemd. Readiness for network configuration can precede forwarding readiness. Use `systemctl enable rrdp.service` for the next boot or `systemctl start rrdp.service` on an already prepared system. Check `journalctl -u rrdp.service -b`, addresses, DHCP leases, default routes, DNS and both IP families. DPDK reports `DPDK ports ready` and later `READY DPDK`.
+
+In kernel mode, the same service waits for the WAN interface when early firewall rules are configured. It pins both TCX links before reporting readiness. The pins survive a process exit. Replacing the WAN triggers a new attachment once the interface is detected. Keep the WAN down until it is protected. For stable per-flow CPU placement, use `flow.mode = "rps"` with `rps_adaptive = false`. Adaptive mode requires unchanged receive counters and interface indices across the sampling interval before considering a CPU set change. Traffic arriving between samples and the actual write can still be reordered.
 
 <a id="changes"></a>
 

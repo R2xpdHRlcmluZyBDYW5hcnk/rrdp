@@ -182,11 +182,6 @@ impl Fast {
                 [rules::permit(k & 8 != 0, k & 4 != 0, k & 2 != 0, k & 1 != 0) as u32],
             )?;
         }
-        for i in 0..32 {
-            let live =
-                rules::reply_live(i & 1 != 0, i & 2 != 0, i & 4 != 0, i & 8 != 0, i & 16 != 0);
-            Map::open(&obj, c"rr_live")?.put([i], [live as u32])?;
-        }
         for i in 0..8 {
             let strict = r.firewall.as_ref().is_some_and(|f| f.strict);
             let echo = rules::echo_valid(strict, i & 1 != 0, i & 2 != 0, i & 4 != 0);
@@ -554,15 +549,59 @@ pub fn guard(iface: &str, r: &Routing) -> Result<()> {
     install_guard(iface, r, false)
 }
 
+fn early_required(r: &Routing) -> bool {
+    r.enabled
+        && r.firewall
+            .as_ref()
+            .is_some_and(|f| f.rules.iter().any(|a| a.early))
+}
+
+// A physical WAN can be named by udev after the service starts. Only
+// absence is transient. A failed verifier, attach or pin must never signal READY.
+pub fn kernel_guard(r: &Routing) -> Result<Option<u32>> {
+    if !early_required(r) {
+        return Ok(None);
+    }
+    let path = std::path::Path::new("/sys/class/net").join(&r.wan);
+    let mut next = std::time::Instant::now();
+    while !path.try_exists()? {
+        if std::time::Instant::now() >= next {
+            info!("Waiting for WAN {} before network configuration", r.wan);
+            crate::notify_service(
+                b"EXTEND_TIMEOUT_USEC=30000000\nSTATUS=Waiting for WAN firewall interface",
+            )?;
+            next = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    protect(r)
+}
+
+// Do not restart the LAN routing service while a hot-unplugged WAN is absent.
+// Refresh its pinned links before publishing the replacement device.
+pub fn reconcile_guard(r: &Routing, guard: &mut Option<u32>) -> Result<()> {
+    if let Some(index) = *guard {
+        // A sysfs directory may still exist while reads of ifindex
+        // already fail with EINVAL during unregister. Query by name once.
+        let name = std::ffi::CString::new(r.wan.as_str())?;
+        let current = unsafe { libc::if_nametoindex(name.as_ptr()) };
+        if current == 0 {
+            let err = std::io::Error::last_os_error();
+            if !matches!(err.raw_os_error(), Some(libc::ENODEV | libc::ENXIO)) {
+                return Err(err).context("query managed WAN");
+            }
+            *guard = Some(0);
+        } else if current != index {
+            *guard = protect(r)?;
+        }
+    }
+    Ok(())
+}
+
 // Attach both new links before replacing any pins from a previous process.
 // A crash leaves the ingress path protected by an old or a new reference.
 pub fn protect(r: &Routing) -> Result<Option<u32>> {
-    if !r.enabled
-        || !r
-            .firewall
-            .as_ref()
-            .is_some_and(|f| f.rules.iter().any(|a| a.early))
-    {
+    if !early_required(r) {
         return Ok(None);
     }
     let index = r.index(&r.wan)?;

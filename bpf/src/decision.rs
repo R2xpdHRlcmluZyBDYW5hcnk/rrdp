@@ -11,6 +11,18 @@ macro_rules! verus {
 
 #[cfg(any(not(target_arch = "bpf"), feature = "fast", verus_keep_ghost))]
 verus! {
+    pub fn reply_live(same_generation:bool,same_port:bool,same_address:bool,same_zone:bool,expired:bool) -> (live:bool)
+        ensures live == (same_generation && same_port && same_address && same_zone && !expired),
+    {
+        if expired {false} else {same_generation && same_zone && same_port && same_address}
+    }
+
+    pub fn established_ack(state:u32,flags:u32) -> (hit:bool)
+        ensures hit == (state == 3 && flags == 16),
+    {
+        state == 3 && flags == 16
+    }
+
     pub fn check_source(local:bool,mode:u32) -> (check:bool)
         ensures check == (!local && mode != 0),
     {

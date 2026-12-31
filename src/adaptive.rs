@@ -4,6 +4,31 @@ use crate::policy::{Busy, Set};
 use crate::rules;
 use std::{cmp::Reverse, collections::BTreeMap, fs, time::Duration};
 
+// Changing a Linux RPS mask rehashes existing connections, including
+// packets still queued on the old CPU. Do not move a busy RX queue.
+#[derive(Default)]
+pub struct RxQuiet(Option<BTreeMap<String, (u32, u64)>>);
+
+impl RxQuiet {
+    pub fn sample(&mut self, ports: &BTreeMap<String, u32>) -> bool {
+        let counters = ports
+            .iter()
+            .map(|(name, &index)| {
+                let path = format!("/sys/class/net/{name}/statistics/rx_packets");
+                let packets = fs::read_to_string(path).ok()?.trim().parse::<u64>().ok()?;
+                Some((name.clone(), (index, packets)))
+            })
+            .collect();
+        self.update(counters)
+    }
+
+    fn update(&mut self, now: Option<BTreeMap<String, (u32, u64)>>) -> bool {
+        let quiet = now.as_ref().is_some_and(|m| !m.is_empty()) && now == self.0;
+        self.0 = now;
+        quiet
+    }
+}
+
 pub struct Adaptive {
     capacity: BTreeMap<u32, u32>,
     pool: Set,
@@ -139,6 +164,21 @@ impl Adaptive {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rps_requires_unchanged_counters_and_devices() {
+        let mut q = RxQuiet::default();
+        let sample = |id, count| Some(BTreeMap::from([("lan".to_owned(), (id, count))]));
+        assert!(!q.update(sample(2, 91)));
+        assert!(q.update(sample(2, 91)));
+        assert!(!q.update(sample(2, 99)));
+        assert!(!q.update(sample(3, 99)));
+        assert!(!q.update(sample(3, 0)));
+        assert!(!q.update(None));
+        assert!(!q.update(None));
+        assert!(!q.update(sample(3, 0)));
+        assert!(q.update(sample(3, 0)));
+    }
 
     fn seconds(s: u64) -> Duration {
         Duration::from_secs(s)

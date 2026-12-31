@@ -24,3 +24,6 @@ for f in examples/relay-io{,-v6}.conf; do
     grep -qx 'After=rrdp.service' "$f"
     if grep -q '^ExecStartPre=.*exit 1' "$f"; then echo "bounded broker wait in $f" >&2; exit 1; fi
 done
+grep -qx 'Before=network-pre.target' rrdp.service
+grep -qx 'Type=notify' rrdp.service
+grep -qx 'ExecStart=/usr/sbin/rrdp serve /etc/rrdp/config.toml' rrdp.service

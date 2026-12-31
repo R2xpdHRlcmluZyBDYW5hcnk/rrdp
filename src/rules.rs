@@ -219,6 +219,7 @@ verus! {
           && (state != 1 || next != 2 || (reply && syn && ack && !fin && !rst))
           && (next != 3 || state == 3 || (state == 2 && !reply && ack && !syn && !fin && !rst))
           && (!(syn && (fin || rst)) || next == 0)
+          && (state != 3 || !ack || syn || fin || rst || next == 3)
           && (state < 5 || next == 0)
           && (state != 4 || next == 0 || next >= 4),
     {
@@ -286,11 +287,5 @@ verus! {
         ensures ok == (mode == 0 || (route && (mode == 1 || (mode == 2 && symmetric)))),
     {
         mode == 0 || (mode == 1 && route) || (mode == 2 && route && symmetric)
-    }
-
-    pub fn reply_live(same_generation:bool,same_port:bool,same_address:bool,same_zone:bool,expired:bool) -> (live:bool)
-        ensures live == (same_generation && same_port && same_address && same_zone && !expired),
-    {
-        if expired {false} else {same_generation && same_zone && same_port && same_address}
     }
 }
