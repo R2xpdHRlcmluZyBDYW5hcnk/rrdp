@@ -2,6 +2,29 @@ use super::policy::*;
 use std::time::Duration;
 
 #[test]
+fn rps_word_order_and_cpu_sets() {
+    use crate::device::rps_mask;
+    for mask in 1..=255u32 {
+        let selected = (0..8).filter(|i| mask & (1 << i) != 0).collect();
+        assert_eq!(rps_mask(&selected), format!("{mask:08x}"));
+    }
+    assert_eq!(
+        rps_mask(&list("0,31-33,63,65").unwrap()),
+        "00000002,80000003,80000001"
+    );
+    assert_eq!(rps_mask(&list("4,6-7").unwrap()), "000000d0");
+    let rps = TEMPLATE.replace("mode = \"generic\"", "mode = \"rps\"");
+    assert_eq!(Config::parse(&rps).unwrap().flow.mode, Mode::Rps);
+}
+
+#[test]
+fn legacy_xdp_restore_journal() {
+    let json = r#"{"masks":[["eth0",2,"rx-0","0f"]],"irqs":{}}"#;
+    let recovered: crate::device::Journal = serde_json::from_str(json).unwrap();
+    assert_eq!(serde_json::to_string(&recovered).unwrap(), json);
+}
+
+#[test]
 fn effective_mask() {
     let all = list("0-7").unwrap();
     let four = list("4-7").unwrap();

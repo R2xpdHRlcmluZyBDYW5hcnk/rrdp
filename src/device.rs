@@ -36,6 +36,25 @@ fn rps_file(dev: &str, q: &str) -> String {
 fn zero(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b == b'0' || b == b',')
 }
+// Linux cpumasks are hexadecimal 32-bit words, most significant first.
+// The kernel may pad the first group or add leading zero words on readback.
+pub fn rps_mask(pool: &Set) -> String {
+    let mut words = vec![0u32; 1 + pool.last().copied().unwrap_or(0) as usize / 32];
+    for &cpu in pool {
+        let word = &mut words[cpu as usize / 32];
+        *word = crate::rules::rps_add(*word, cpu);
+    }
+    words
+        .iter()
+        .rev()
+        .map(|w| format!("{w:08x}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+fn same_mask(a: &str, b: &str) -> bool {
+    a.trim_start_matches(['0', ','])
+        .eq_ignore_ascii_case(b.trim_start_matches(['0', ',']))
+}
 fn queues(dev: &str) -> Result<Vec<String>> {
     let mut names = Vec::new();
     for entry in fs::read_dir(format!("/sys/class/net/{dev}/queues"))? {
@@ -109,7 +128,7 @@ impl Devices {
             irqs,
         })
     }
-    pub fn validate(&self, active: bool) -> Result<()> {
+    pub fn validate(&self, xdp_active: bool) -> Result<()> {
         for (d, &i) in &self.ports {
             ensure!(index(d)? == i, "{d} replaced");
         }
@@ -120,7 +139,7 @@ impl Devices {
             ensure!(queues(d)? == *qs, "RX queues changed");
             for q in qs {
                 let mask = read(&rps_file(d, q))?;
-                ensure!(!active || zero(&mask), "RPS changed externally on {d}");
+                ensure!(!xdp_active || zero(&mask), "RPS changed externally on {d}");
             }
         }
         Ok(())
@@ -150,9 +169,17 @@ impl Devices {
         Ok(out)
     }
 }
+type SavedMask = (String, u32, String, String);
 #[derive(Serialize, Deserialize, Default)]
 pub struct Journal {
-    masks: Vec<(String, u32, String, String)>,
+    // All queues share one immutable target. Old XDP journals only suspended RPS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rps_target: Option<String>,
+    masks: Vec<SavedMask>,
+    // Persist the batch before its first write. Both lists are restored
+    // on exit, including a crash between the writes and the next save.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending: Vec<SavedMask>,
     // interface, ifindex, original requested CPU list, expected new CPU, previous CPU
     irqs: BTreeMap<u32, (String, u32, String, u32, u32)>,
 }
@@ -161,6 +188,12 @@ fn write(path: &str, value: &str) -> Result<()> {
     Ok(())
 }
 impl Journal {
+    pub fn new(rps_target: Option<String>) -> Self {
+        Self {
+            rps_target,
+            ..Self::default()
+        }
+    }
     fn save(&self) -> Result<()> {
         let tmp = format!("{STATE}.tmp");
         fs::write(&tmp, serde_json::to_vec(self)?)?;
@@ -168,11 +201,79 @@ impl Journal {
         Ok(())
     }
     pub fn forget_removed(&mut self, dev: &Devices) {
-        self.masks
-            .retain(|(d, id, _, _)| dev.ports.get(d) == Some(id));
+        self.masks.retain(|(d, id, q, _)| {
+            dev.ports.get(d) == Some(id) && dev.queues.get(d).is_some_and(|qs| qs.contains(q))
+        });
         self.irqs.retain(|n, (d, id, _, _, _)| {
             dev.ports.get(d) == Some(id) && dev.irqs.get(n) == Some(d)
         });
+    }
+    fn rollback_rps(&mut self) -> Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let mut failures = Vec::new();
+        for mask in self.pending.iter().rev() {
+            if let Err(e) = restore_mask(mask, self.rps_target.as_deref().unwrap_or("0")) {
+                failures.push(e.to_string());
+            }
+        }
+        ensure!(failures.is_empty(), "incomplete RPS rollback: {failures:?}");
+        self.pending.clear();
+        self.save()
+    }
+    pub fn reconcile_rps(&mut self, dev: &Devices) -> Result<()> {
+        self.rollback_rps()?;
+        let Some(target) = &self.rps_target else {
+            return Ok(());
+        };
+        let mut pending = Vec::new();
+        for (d, qs) in &dev.queues {
+            let id = dev.ports[d];
+            for q in qs {
+                if self
+                    .masks
+                    .iter()
+                    .any(|(name, i, nr, _)| name == d && *i == id && nr == q)
+                {
+                    // A later administrator change takes precedence until restart.
+                    continue;
+                }
+                pending.push((d.clone(), id, q.clone(), read(&rps_file(d, q))?));
+            }
+        }
+        if pending.is_empty() {
+            return Ok(());
+        }
+        self.pending = pending;
+        if let Err(e) = self.save() {
+            self.pending.clear();
+            return Err(e);
+        }
+        let result = self
+            .pending
+            .iter()
+            .try_for_each(|(d, id, q, old)| -> Result<()> {
+                let path = rps_file(d, q);
+                ensure!(
+                    index(d)? == *id && read(&path)? == *old,
+                    "RPS changed during activation on {d}/{q}"
+                );
+                if !same_mask(old, target) {
+                    write(&path, target)?;
+                    ensure!(same_mask(&read(&path)?, target), "RPS readback {d}/{q}");
+                }
+                info!("RPS {d}/{q} mask={target}");
+                Ok(())
+            });
+        if let Err(e) = result {
+            // Roll back the new queues only. Existing devices stay operational.
+            self.rollback_rps()
+                .with_context(|| format!("RPS activation failed: {e:#}"))?;
+            return Err(e);
+        }
+        self.masks.append(&mut self.pending);
+        Ok(())
     }
     pub fn suspend_rps(&mut self, dev: &Devices, name: &str) -> Result<()> {
         let offset = self.masks.len();
@@ -245,24 +346,31 @@ impl Journal {
         anyhow::bail!("IRQ {} readback mismatch", b.irq)
     }
 }
+fn restore_mask((d, i, q, old): &SavedMask, target: &str) -> Result<()> {
+    let p = rps_file(d, q);
+    if !Path::new(&p).try_exists()? {
+        return Ok(());
+    }
+    if !crate::rules::restore_rps(
+        index(d)? == *i,
+        same_mask(&read(&p)?, target),
+        !same_mask(old, target),
+    ) {
+        info!("SKIP changed RPS {d}/{q}");
+        return Ok(());
+    }
+    write(&p, old)?;
+    ensure!(same_mask(&read(&p)?, old), "RPS readback {d}/{q}");
+    Ok(())
+}
 pub fn restore() -> Result<()> {
     if !Path::new(STATE).try_exists()? {
         return Ok(());
     }
     let j: Journal = serde_json::from_slice(&fs::read(STATE)?)?;
     let mut failures = Vec::new();
-    for (d, i, q, old) in j.masks {
-        let attempt = || -> Result<()> {
-            let p = rps_file(&d, &q);
-            if index(&d).ok() != Some(i) || !zero(&read(&p)?) {
-                info!("SKIP changed RPS {d}/{q}");
-                return Ok(());
-            }
-            write(&p, &old)?;
-            ensure!(read(&p)? == old, "RPS readback {d}");
-            Ok(())
-        };
-        if let Err(e) = attempt() {
+    for mask in j.pending.iter().rev().chain(&j.masks) {
+        if let Err(e) = restore_mask(mask, j.rps_target.as_deref().unwrap_or("0")) {
             failures.push(e.to_string());
         }
     }

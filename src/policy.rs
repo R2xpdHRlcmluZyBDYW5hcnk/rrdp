@@ -56,6 +56,7 @@ pub struct Flow {
 pub enum Mode {
     Generic,
     Native,
+    Rps,
 }
 #[derive(Deserialize, Debug, PartialEq)]
 #[serde(rename_all = "snake_case")]

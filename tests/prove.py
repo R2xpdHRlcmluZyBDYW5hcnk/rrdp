@@ -126,3 +126,23 @@ after = If(And(rescan, valid), staged, active)
 prove('resync on event, overflow, retry, fallback or deadline', [],
       Or(And(Not(rescan), Or(event, overflow, retry, Not(listening), age >= 30000)),
          And(Not(valid), after != active)))
+
+# A CPU in the supported 16-bit list has exactly one 32-bit word and one
+# bit. Induct over insertions, checking any queried CPU, including bit 31.
+from z3 import LShR
+add, query, before = BitVecs('rps_add rps_query rps_before', 32)
+inserted = If(LShR(add, 5) == LShR(query, 5), before | (1 << (add & 31)), before)
+bit = 1 << (query & 31)
+prove('RPS insertion sets exactly the requested CPU across words', [],
+      ((inserted & bit) != 0) != Or(add == query, (before & bit) != 0))
+
+# Assume stable queue identity and atomic sysfs writes between check and
+# write. A crash can leave any subset of the recorded batch applied.
+saved, desired, external = BitVecs('rps_saved rps_desired rps_external', 32)
+applied, replaced, edited = [Bool(n) for n in ('rps_applied','rps_replaced','rps_edited')]
+live = If(Or(replaced, edited), external, If(applied, desired, saved))
+restored = If(And(Not(replaced), live == desired, saved != desired), saved, live)
+prove('RPS rollback restores any applied subset, including repeated recovery',
+      [Not(replaced), Not(edited)], restored != saved)
+prove('RPS rollback preserves new device or divergent administrator mask',
+      [Or(replaced, And(edited, external != desired))], restored != external)

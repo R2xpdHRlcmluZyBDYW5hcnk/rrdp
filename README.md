@@ -103,6 +103,16 @@ IPv6 邻居探测使用独立的确认通道。中继在添加临时 `/128` 路�
 
 委托模式下先升级 router-route 至 0.2.3 或以上，再使用 ipv6-relay 0.3.7。旧版 IPv6 中继使用不带确认的通道，两端升级后才能修复临时路由过早撤销的问题。
 
+## 接收队列与 CPU
+
+要使用 Linux 接收包分流（RPS），在现有配置中将 `flow.enabled` 设为 `true`、`flow.mode` 设为 `"rps"`，并将 `flow.interfaces` 设为需要管理的接口。它与 `generic`、`native` 两种 XDP 模式互斥。`flow.enabled = false` 保持队列原状。TCX 和 IRQ 调度各自独立。
+
+RPS 为每个受管接口的所有接收队列写入同一组 `monitor.cpus`。例如 `"4-7"` 对应十六进制 `f0`，`"4,6-7"` 对应 `d0`。`"auto"` 使用在线 CPU 与服务进程允许集合的交集。手动指定的 CPU 必须全部可用。内核按流哈希分配后续处理，各核工作量可能不同。XDP 的权重、队列和闲置重选参数不参与 RPS 调度。
+
+先停止其他管理同一队列的脚本或服务，确认队列未启用 RFS（`rps_flow_cnt` 为零）。执行 `router-route check /etc/router-route/config.toml` 后重启 `router-route.service`。可用 `cat /sys/class/net/eth0/queues/rx-*/rps_cpus` 核对目标网卡，替换为实际接口名。未出现的接口在后续监控周期重试。
+
+写入前记录原掩码和接口索引。新一批队列设置失败时回滚本批并重试。服务停止时只恢复仍属于原接口且掩码与本次设置相符的队列，保留运行期间的外部修改。崩溃后由服务的 `ExecStopPost` 或下次启动恢复。回退到旧包前应先用当前版本停止服务，并恢复旧版支持的配置。
+
 ## 运行日志
 
 `monitor.log_level` 默认为 `"error"`，仅输出错误。临时改为 `"info"` 并重启服务可查看接口变化、CPU 负载、转发计数和 GeoIP 更新结果。`check`、`plan`、`preview`、`probe` 等手动命令仍会显示结果。
@@ -126,7 +136,7 @@ systemctl enable --now router-route
 journalctl -u router-route -b
 ```
 
-fetch 只在使用 GeoIP 时执行。plan 读取接口、路由和数据库，probe 只测试 CPU/XDP 准备。实际挂载和完整内核验证由 run 执行。TCX 计数依次显示转发、地址转换、策略拒绝、无效、未匹配、MTU 与超时反馈、修改失败和关联差错。
+fetch 只在使用 GeoIP 时执行。plan 读取接口、路由和数据库，probe 检查 CPU 和接收队列，按配置准备 XDP 或显示目标 RPS 掩码，不改动队列。实际挂载、写入和完整内核验证由 run 执行。TCX 计数依次显示转发、地址转换、策略拒绝、无效、未匹配、MTU 与超时反馈、修改失败和关联差错。
 
 ## 本地构建和验证
 
@@ -155,6 +165,7 @@ sudo env ROUTER_BPF_DIR="$ROUTER_BPF_DIR" bash tests/netns.sh "$bin"
 sudo bash tests/geoip.sh "$bin"
 sudo bash tests/links.sh "$bin"
 sudo bash tests/events.sh "$bin"
+sudo bash tests/rps.sh "$bin"
 sudo env RELAY6="$PWD/target/protocols/x86_64-unknown-linux-musl/release/ipv6-relay" bash tests/probes.sh "$bin"
 sudo env TEST_DB=/var/lib/router-route/geoip.dat \
     RELAY4="$PWD/target/protocols/x86_64-unknown-linux-musl/release/ipv4-relay" \
@@ -162,7 +173,7 @@ sudo env TEST_DB=/var/lib/router-route/geoip.dat \
     bash tests/route.sh "$bin"
 ```
 
-GeoIP 热更新测试使用 OpenSSL 在隔离命名空间内生成临时证书。接口测试只操作该测试创建的虚拟设备。
+GeoIP 热更新测试使用 OpenSSL 在隔离命名空间内生成临时证书。接口测试只操作该测试创建的虚拟设备。RPS 测试需要 CPU 4 至 7，覆盖掩码选择、部分写入失败、接口重建、外部改动和崩溃恢复。RPS 证明假设队列身份在检查与写入之间稳定，单次掩码写入原子完成。Verus 检查字内置位和恢复条件，Z3 检查跨字 CPU 选择和任意已写入子集的恢复。
 
 ### 开发机本地回环对照
 
@@ -177,6 +188,8 @@ sudo bash tests/scans.sh "$bin"
 ```
 
 scans.sh 在没有路由变更、未启用中继的环境里，统计启动后连续 10 个监控周期调用 ip 命令和全量扫描的次数。开启中继后，每周期另需检查 IPv4 和 IPv6 代理邻居。
+
+RPS 对照由脚本为旧程序预设掩码，新程序通过内置 RPS 写入。两侧均检查实际掩码为 `f0`，并核对退出后的恢复结果。
 
 1000 流模式使用 10 对 iperf3 进程，每对建立 100 条 TCP 数据连接，套接字缓冲参数为 `-w 64K`。发送端绑定 CPU 8 到 18 中的偶数核，接收端绑定 20 到 30 中的偶数核。需要足够的内存和线程配额。预热 2 秒后每组至少测 5 秒。脚本在启动 4 秒时用 ss 逐一核对 1000 条数据连接和 10 条控制连接，确认每条数据流均收到数据。吞吐为 10 个进程报告的接收速率之和，重传为发送端总数。多流模式不运行单流延迟和程序计时。
 

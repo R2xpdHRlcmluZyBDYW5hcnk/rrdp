@@ -12,6 +12,18 @@ macro_rules! verus {
 }
 
 verus! {
+    pub fn rps_add(word:u32,cpu:u32) -> (out:u32)
+        ensures out == (word | (1u32 << (cpu % 32))),
+    {
+        word | (1u32 << (cpu % 32))
+    }
+
+    pub fn restore_rps(same_device:bool,owned:bool,changed:bool) -> (ok:bool)
+        ensures ok == (same_device && owned && changed),
+    {
+        same_device && owned && changed
+    }
+
     pub fn rescan(listening:bool,retry:bool,age_ms:u64) -> (due:bool)
         ensures due == (!listening || retry || age_ms >= 30000),
     {

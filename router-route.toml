@@ -20,7 +20,8 @@ verify_interval_ms = 25
 [flow]
 enabled = true
 interfaces = ["eth0", "eth1"]
-# generic 适用于缺少原生 XDP 的驱动。native 要求驱动支持 redirect。
+# rps 按 monitor.cpus 设置每个接收队列，不挂载 XDP。
+# generic 使用通用 XDP。native 要求驱动支持 redirect。以下权重和桶参数仅用于 XDP。
 mode = "generic"
 # 只让负载不超过最闲核加此差值的核心接收新分配，按剩余容量加权。
 slack_points = 20

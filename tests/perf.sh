@@ -17,6 +17,7 @@ sed -i -e '/^\[routing\]$/a rules = []' -e 's/^cpus = .*/cpus = "4-7"/' \
     -e 's/^idle_ms = .*/idle_ms = 300000/' -e 's/^masquerade4 = true/masquerade4 = false/' /run/test.toml
 sed 's/eth0/eth2/g' examples/one-way.toml >>/run/test.toml
 sed '/^\[flow\]/,/^\[routing\]/s/^enabled = true/enabled = false/' /run/test.toml >/run/off.toml
+sed 's/^mode = "generic"/mode = "rps"/' /run/test.toml >/run/rps.toml
 ip netns exec ns2 taskset -c 12 python3 tests/perf.py echo &
 echo_pid=$!
 function cleanup {
@@ -62,7 +63,10 @@ function run_sample {
     local label=$1 mode=$2 exe=$old cfg=/run/off.toml mask=00
     if [[ $label == new ]]; then exe=$PERF_NEW; fi
     if [[ $mode == generic ]]; then cfg=/run/test.toml; fi
-    if [[ $mode == rps ]]; then mask=f0; fi
+    if [[ $mode == rps ]]; then
+        # The baseline may predate built-in RPS. Both runs must reach the same mask.
+        if [[ $label == new ]]; then cfg=/run/rps.toml; else mask=f0; fi
+    fi
     for dev in eth1 eth2; do
         file=/sys/class/net/$dev/queues/rx-0/rps_cpus
         echo "$mask" >"$file"
@@ -74,6 +78,9 @@ function run_sample {
     grep -q READY /run/rr.log
     for dev in eth1 eth2; do
         grep -Fq "TCX attached ifindex=$(cat /sys/class/net/$dev/ifindex) " /run/rr.log
+        if [[ $mode == rps ]]; then
+            [[ $(cat /sys/class/net/$dev/queues/rx-0/rps_cpus) =~ ^0*f0$ ]]
+        fi
         if [[ $mode == generic ]]; then
             ip -details link show "$dev" | grep -q xdpgeneric
         elif ip -details link show "$dev" | grep -q xdp; then
@@ -97,6 +104,9 @@ function run_sample {
     wait "$pid" || :
     unset pid
     "$exe" restore
+    for dev in eth1 eth2; do
+        [[ $(cat /sys/class/net/$dev/queues/rx-0/rps_cpus) =~ ^0*$mask$ ]]
+    done
 }
 for ((round=1;round<=rounds;round++)); do
     order=(old new)

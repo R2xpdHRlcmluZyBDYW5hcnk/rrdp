@@ -165,6 +165,7 @@ impl Xdp {
         opt.flags = match mode {
             Mode::Generic => b::XDP_FLAGS_SKB_MODE,
             Mode::Native => b::XDP_FLAGS_DRV_MODE,
+            Mode::Rps => anyhow::bail!("RPS does not attach XDP"),
         };
         let fd = rc(unsafe {
             b::bpf_link_create(b::bpf_program__fd(prog), index as i32, b::BPF_XDP, &opt)

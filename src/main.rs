@@ -43,6 +43,8 @@ fn summary(picks: &[u32]) -> BTreeMap<u32, usize> {
 fn monitor(cfg: &Config, mode: &str) -> Result<()> {
     kernel()?;
     let pool = cfg.cpus()?;
+    let xdp_enabled = cfg.flow.enabled && cfg.flow.mode != Mode::Rps;
+    let rps = (cfg.flow.enabled && cfg.flow.mode == Mode::Rps).then(|| device::rps_mask(&pool));
     let mut dev = match Devices::scan(cfg) {
         Ok(dev) => dev,
         Err(e) if mode == "run" => {
@@ -55,10 +57,10 @@ fn monitor(cfg: &Config, mode: &str) -> Result<()> {
         dev.validate(false)?;
     }
     info!(
-        "CPUs {pool:?}, ports {:?}, IRQ {:?}, XDP {:?}",
+        "CPUs {pool:?}, ports {:?}, IRQ {:?}, RX queues {:?}",
         dev.ports, dev.irqs, dev.queues
     );
-    if mode != "run" {
+    if mode != "run" && xdp_enabled {
         for name in dev.queues.keys() {
             xdp::vacant(dev.ports[name], &cfg.flow.mode)?;
         }
@@ -73,15 +75,21 @@ fn monitor(cfg: &Config, mode: &str) -> Result<()> {
     let mut current = Sample::read(!dev.irqs.is_empty())?;
     let load = current.busy(&prev, &pool);
     ensure!(!load.is_empty(), "no valid CPU sample");
-    let picks = choices(&load, &cfg.flow)?;
-    info!(
-        "busy (basis points) {load:?}, new slot weights {:?}",
-        summary(&picks)
-    );
+    let picks = if xdp_enabled {
+        let picks = choices(&load, &cfg.flow)?;
+        info!(
+            "busy (basis points) {load:?}, new slot weights {:?}",
+            summary(&picks)
+        );
+        picks
+    } else {
+        info!("busy (basis points) {load:?}, RPS mask {rps:?}");
+        Vec::new()
+    };
     if mode == "preview" {
         return Ok(());
     }
-    let mut x = if cfg.flow.enabled {
+    let mut x = if xdp_enabled {
         Some(xdp::Xdp::prepare(&pool, &cfg.flow, &picks)?)
     } else {
         None
@@ -90,13 +98,15 @@ fn monitor(cfg: &Config, mode: &str) -> Result<()> {
         eprintln!("PROBE passed without attaching or writing IRQ/RPS");
         return Ok(());
     }
-    let mut journal = Journal::default();
+    let mut journal = Journal::new(rps);
     ensure!(cfg.cpus()? == pool, "affinity changed");
     if let Some(x) = x.as_mut() {
         if let Err(e) = x.reconcile(&dev, &cfg.flow.mode, &mut journal) {
             eprintln!("XDP activation deferred: {e:#}");
         }
         x.activate()?;
+    } else if let Err(e) = journal.reconcile_rps(&dev) {
+        eprintln!("RPS activation deferred: {e:#}");
     }
     let mut routing = if cfg.routing.enabled {
         Some(route::Runtime::start(&cfg.routing, cfg.delay())?)
@@ -106,7 +116,10 @@ fn monitor(cfg: &Config, mode: &str) -> Result<()> {
     let start = Instant::now();
     let mut decision = Decision::default();
     let mut n = 0u64;
-    info!("READY effective CPUs {pool:?}, mode {:?}", cfg.flow.mode);
+    info!(
+        "READY effective CPUs {pool:?}, mode {:?}",
+        cfg.flow.enabled.then_some(&cfg.flow.mode)
+    );
     loop {
         if let Some(state) = routing.as_mut() {
             state.poll(&cfg.routing, n % cfg.monitor.report_samples == 0)?;
@@ -123,8 +136,10 @@ fn monitor(cfg: &Config, mode: &str) -> Result<()> {
             }
             if let Some(x) = x.as_mut() {
                 x.reconcile(&dev, &cfg.flow.mode, &mut journal)?;
+            } else if let Err(e) = journal.reconcile_rps(&dev) {
+                eprintln!("RPS activation deferred: {e:#}");
             }
-            dev.validate(true)?;
+            dev.validate(xdp_enabled)?;
             dev.links(&pool)
         })()
         .unwrap_or_else(|e| {
