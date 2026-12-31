@@ -190,6 +190,7 @@ pub struct Daemon {
     sweep_interval: Duration,
     next_sweep: Instant,
     reconcile_at: Option<Instant>,
+    retry_io_at: Option<Instant>,
     notify_prefix: bool,
     miss_limit: u64,
     withdrawal_interval: Duration,
@@ -209,6 +210,7 @@ impl Daemon {
             sweep_interval: DEFAULT_INTERVAL,
             next_sweep: Instant::now() + DEFAULT_INTERVAL,
             reconcile_at: None,
+            retry_io_at: None,
             notify_prefix: true,
             miss_limit: 3,
             withdrawal_interval: DEFAULT_INTERVAL,
@@ -369,7 +371,18 @@ impl Daemon {
 
     pub fn run(&mut self) -> Result<()> {
         loop {
-            let batch = self.poll_ready().context("wait for relay input")?;
+            let batch = match self.poll_ready() {
+                Err(Errno::ECONNRESET) if std::env::var_os("RELAY_IO_SOCKET").is_some() => {
+                    // A broker restart invalidates the old control channels.
+                    // Do not fall back to raw sockets or reread the JSON file.
+                    for iface in self.interfaces.values_mut() {
+                        iface.listeners = None;
+                        iface.solicit = None;
+                    }
+                    Vec::new()
+                }
+                result => result.context("wait for relay input")?,
+            };
             if !self.process_batch(batch)? {
                 return Ok(());
             }
@@ -435,6 +448,7 @@ impl Daemon {
         let deadline = self
             .reconcile_at
             .into_iter()
+            .chain(self.retry_io_at)
             .chain(
                 self.interfaces
                     .values()
@@ -453,7 +467,7 @@ impl Daemon {
             result => {
                 result?;
                 if std::env::var_os("RELAY_IO_SOCKET").is_some()
-                    && fds.iter().any(|p| {
+                    && fds.iter().skip(2).any(|p| {
                         p.revents()
                             .is_some_and(|e| e.intersects(PollFlags::POLLHUP | PollFlags::POLLNVAL))
                     })
@@ -636,8 +650,38 @@ impl Daemon {
         repeat
     }
 
+    // TAP link-up can precede the broker's listen(). A failed registration
+    // then has no socket to poll and may never receive another link event.
+    fn retry_io(&mut self, now: Instant) {
+        if std::env::var_os("RELAY_IO_SOCKET").is_none() {
+            return;
+        }
+        let missing =
+            |iface: &Interface| iface.enabled && iface.link.running && iface.listeners.is_none();
+        if self.retry_io_at.is_some_and(|at| now >= at) {
+            self.retry_io_at = None;
+            let links: Vec<_> = self
+                .interfaces
+                .values()
+                .filter(|iface| missing(iface))
+                .map(|iface| iface.link.clone())
+                .collect();
+            for link in links {
+                // Reuse the normal link-up path, including RS and mirror seeding.
+                self.link_event(link, false);
+            }
+        }
+        if self.interfaces.values().any(missing) {
+            self.retry_io_at
+                .get_or_insert_with(|| Instant::now() + RECONCILE_DELAY);
+        } else {
+            self.retry_io_at = None;
+        }
+    }
+
     fn run_timers(&mut self) {
         let now = Instant::now();
+        self.retry_io(now);
         if self.reconcile_at.is_some_and(|deadline| now >= deadline) {
             self.reconcile_at = None;
             self.mirrors.reassert(&self.kernel, &self.interfaces);

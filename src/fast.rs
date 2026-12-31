@@ -84,6 +84,9 @@ impl Fast {
         Self::attach(r, s, geo, false)
     }
     fn attach(r: &Routing, s: &Snapshot, geo: &Database, guard: bool) -> Result<Self> {
+        Self::load(r, s, geo, guard, 2)
+    }
+    fn load(r: &Routing, s: &Snapshot, geo: &Database, guard: bool, retries: u8) -> Result<Self> {
         let comm = !guard && r.local_output && r.all_rules().any(|rule| rule.process.is_some());
         let raw =
             unsafe { b::bpf_object__open_mem(ELF.as_ptr().cast(), ELF.len() as _, ptr::null()) };
@@ -124,7 +127,14 @@ impl Fast {
             obj.resize(c"rr_frag", fw.fragments)?;
             obj.resize(c"rr_routes", fw.prefixes * 2)?;
         }
-        rc(unsafe { b::bpf_object__load(raw) }).context("load routing BPF")?;
+        let status = unsafe { b::bpf_object__load(raw) };
+        if status == -libc::EAGAIN && retries > 0 {
+            // No links exist yet. A failed load requires a fresh libbpf object.
+            drop(obj);
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            return Self::load(r, s, geo, guard, retries - 1);
+        }
+        rc(status).context("load routing BPF")?;
         let mut links = vec![];
         let mut link = |p, dev, kind| -> Result<()> {
             let mut opts: b::bpf_link_create_opts = unsafe { std::mem::zeroed() };

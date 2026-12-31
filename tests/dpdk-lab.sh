@@ -152,15 +152,18 @@ fi
 if [[ ${CHECK_NM:-0} == 1 ]];then
     source tests/boot-nm.sh
 fi
-for i in 1 2;do
-    ip link set eth$i up
-    ip addr add 10.$i.0.1/24 dev eth$i
-    ip -6 addr add 2001:db8:$i::1/64 dev eth$i nodad
-    ip neigh replace 10.$i.0.2 lladdr 02:00:00:00:0$i:02 nud permanent dev eth$i
-    ip -6 neigh replace 2001:db8:$i::2 lladdr 02:00:00:00:0$i:02 nud permanent dev eth$i
-done
-ip route add default via 10.2.0.2
-ip -6 route add default via 2001:db8:2::2
+configure_lab_ports() {
+    for i in 1 2;do
+        ip link set eth$i up
+        ip addr replace 10.$i.0.1/24 dev eth$i
+        ip -6 addr replace 2001:db8:$i::1/64 dev eth$i nodad
+        ip neigh replace 10.$i.0.2 lladdr 02:00:00:00:0$i:02 nud permanent dev eth$i
+        ip -6 neigh replace 2001:db8:$i::2 lladdr 02:00:00:00:0$i:02 nud permanent dev eth$i
+    done
+    ip route replace default via 10.2.0.2
+    ip -6 route replace default via 2001:db8:2::2
+}
+configure_lab_ports
 if [[ $mode == ebpf ]];then
     action=run
     if [[ ${CHECK_RELOAD:-0} == 1 ]]; then action=serve; fi

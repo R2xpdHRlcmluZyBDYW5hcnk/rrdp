@@ -135,6 +135,7 @@ pub struct Daemon {
     sweep_interval: Duration,
     next_sweep: Instant,
     reconcile_at: Option<Instant>,
+    retry_io_at: Option<Instant>,
 }
 
 impl Daemon {
@@ -151,6 +152,7 @@ impl Daemon {
             sweep_interval: DEFAULT_SWEEP,
             next_sweep: Instant::now() + DEFAULT_SWEEP,
             reconcile_at: None,
+            retry_io_at: None,
         })
     }
 
@@ -281,7 +283,17 @@ impl Daemon {
 
     pub fn run(&mut self) -> Result<()> {
         loop {
-            let batch = self.poll_ready().context("wait for relay input")?;
+            let batch = match self.poll_ready() {
+                Err(Errno::ECONNRESET) if std::env::var_os("RELAY_IO_SOCKET").is_some() => {
+                    // A broker restart invalidates the old control channels.
+                    // Do not fall back to raw sockets or reread the JSON file.
+                    for iface in self.interfaces.values_mut() {
+                        iface.listeners = None;
+                    }
+                    Vec::new()
+                }
+                result => result.context("wait for relay input")?,
+            };
             if !self.process_batch(batch)? {
                 return Ok(());
             }
@@ -322,8 +334,53 @@ impl Daemon {
         Ok(true)
     }
 
+    // TAP link-up can precede the broker's listen(). A failed registration
+    // then has no socket to poll and may never receive another link event.
+    fn retry_io(&mut self, now: Instant) {
+        if std::env::var_os("RELAY_IO_SOCKET").is_none() {
+            return;
+        }
+        let missing = |iface: &Interface| {
+            iface.info.enabled
+                && iface.info.running
+                && iface
+                    .listeners
+                    .as_ref()
+                    .is_none_or(|s| iface.info.upstream && s.client.is_none())
+        };
+        if self.retry_io_at.is_some_and(|at| now >= at) {
+            self.retry_io_at = None;
+            let mut restored = false;
+            for iface in self.interfaces.values_mut().filter(|iface| missing(iface)) {
+                if let Some(listeners) = &mut iface.listeners {
+                    listeners.client = upstream_client_socket(&iface.info.device);
+                } else {
+                    self.generation += 1;
+                    match Listeners::open(&iface.info, self.generation) {
+                        Ok(listeners) => {
+                            iface.listeners = Some(listeners);
+                            iface.info.configure_arp(true);
+                            restored = true;
+                        }
+                        Err(e) => debug!("relay retry on {}: {e}", iface.info.device),
+                    }
+                }
+            }
+            if restored {
+                self.reconcile_mirrors();
+            }
+        }
+        if self.interfaces.values().any(missing) {
+            self.retry_io_at
+                .get_or_insert_with(|| Instant::now() + RECONCILE_DELAY);
+        } else {
+            self.retry_io_at = None;
+        }
+    }
+
     fn run_timers(&mut self) {
         let now = Instant::now();
+        self.retry_io(now);
         if self.reconcile_at.is_some_and(|deadline| now >= deadline) {
             self.reconcile_at = None;
             for iface in self
@@ -367,7 +424,9 @@ impl Daemon {
         }
         let deadline = self
             .reconcile_at
-            .map_or(self.next_sweep, |time| time.min(self.next_sweep));
+            .into_iter()
+            .chain(self.retry_io_at)
+            .fold(self.next_sweep, Instant::min);
         let wait = deadline.saturating_duration_since(Instant::now());
         let millis = wait.as_millis().saturating_add(1).min(i32::MAX as u128);
         let timeout = PollTimeout::try_from(millis).expect("clamped poll timeout");
@@ -376,7 +435,7 @@ impl Daemon {
             result => {
                 result?;
                 if std::env::var_os("RELAY_IO_SOCKET").is_some()
-                    && fds.iter().any(|p| {
+                    && fds.iter().skip(2).any(|p| {
                         p.revents()
                             .is_some_and(|e| e.intersects(PollFlags::POLLHUP | PollFlags::POLLNVAL))
                     })

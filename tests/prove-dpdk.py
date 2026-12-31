@@ -29,6 +29,25 @@ prove("a failed reload preserves the live filter bank", valid + [Not(commit)],
 prove("a successful reload selects the staged filter and interface slot",
       valid + [commit], selected * 512 + index != slot)
 
+# Relay retries use a monotonic deadline, independent of the link event
+# stream. Assume the poll loop runs after each timeout and registration
+# succeeds once the authenticated broker is ready on a stable interface.
+now, due = Ints("retry_now retry_due")
+enabled, listening, broker = Bools("enabled listening broker")
+pending = And(enabled, Not(listening))
+attempt = And(pending, due >= 0, now >= due)
+missing = And(pending, Not(And(attempt, broker)))
+deadline = If(missing, If(Or(due < 0, attempt), now + 2000, due), -1)
+bounds = [now >= 0, due >= -1, due <= now + 2000]
+prove("pending registration has a bounded retry wakeup", bounds + [missing],
+      Or(deadline <= now, deadline > now + 2000))
+prove("busy link event stream cannot postpone an outstanding retry",
+      bounds + [pending, due > now], deadline != due)
+prove("a ready broker clears a due retry", bounds + [pending, broker, due >= 0, due <= now],
+      Or(missing, deadline != -1))
+prove("disabled and connected relay interfaces do not retry",
+      bounds + [Or(Not(enabled), listening)], Or(attempt, deadline != -1))
+
 # One logical owner for each side. Linux may schedule each on any CPU.
 a, b, q, cpu_a, cpu_b = Ints("a b q cpu_a cpu_b")
 sides = [a >= 0, a < 2, b >= 0, b < 2, a != b]

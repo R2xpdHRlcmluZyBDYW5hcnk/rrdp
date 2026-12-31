@@ -42,6 +42,41 @@ r6=$!
 sleep .8
 kill -0 "$r4" "$r6"
 test "$(grep -c 'I/O registered' /run/log)" -ge "$((registrations + 11))"
+if [[ ${CHECK_REJOIN:-0} == 1 ]]; then
+    # Exercise a broker outage with both relay processes still running.
+    # Kernel mode also reproduces a link-up while the listener is absent.
+    kill -TERM "$rpid"
+    wait "$rpid" || test "$?" = 143
+    if [[ $mode == dpdk ]]; then
+        for i in {1..100}; do [[ ! -e /sys/class/net/eth2 ]] && break; sleep .05; done
+        test ! -e /sys/class/net/eth2
+    else
+        for i in 1 2; do ip link set eth$i down; ip link set eth$i up; done
+    fi
+    sleep 2.5
+    kill -0 "$r4"
+    kill -0 "$r6"
+    taskset -c "${POOL:-4-7}" "$bin" serve /run/test.toml >/run/log 2>&1 &
+    rpid=$!
+    for i in {1..180}; do
+        for pid in "$rpid" "$r4" "$r6"; do kill -0 "$pid"; done
+        if [[ $mode == dpdk ]]; then grep -q 'DPDK ports ready' /run/log && break
+        else grep -q READY /run/log && break; fi
+        sleep .05
+    done
+    configure_lab_ports
+    for i in 1 2; do ip -6 addr replace fe80::$i:1/64 dev eth$i nodad; done
+    registered_channels() {
+        ss -xapH | awk -v id="pid=$rpid," 'index($0,id) && $1=="u_seq" && /ESTAB/ {n++}END{print n+0}'
+    }
+    for i in {1..140}; do
+        for pid in "$rpid" "$r4" "$r6"; do kill -0 "$pid"; done
+        [[ $(registered_channels) == 11 ]] && break
+        sleep .05
+    done
+    [[ $(registered_channels) == 11 ]]
+    echo 'Both relays rejoined with 11 channels after rrdp restart PASS'
+fi
 ip netns exec ns2 python3 tests/relay.py server &
 relayserver=$!
 sleep .2

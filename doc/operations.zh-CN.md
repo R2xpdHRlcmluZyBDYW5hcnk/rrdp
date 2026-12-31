@@ -58,4 +58,4 @@ AF_PACKET 开机准备需要提前提供 `tun`、`sch_ingress`、`cls_matchall` 
 
 IPv4 和 IPv6 中继各有独立服务及 JSON 文件。按需安装相应软件包，对照 `RELAY-SHA256SUMS` 校验，在启用前完成配置。独立模式下各自打开套接字。委托模式需要启用 `routing.relay_io.enabled`，将 [IPv4 覆盖配置](../examples/relay-io.conf) 或 [IPv6 覆盖配置](../examples/relay-io-v6.conf) 分别安装到 `/etc/systemd/system/ipv4-relay.service.d/rrdp.conf` 或 `/etc/systemd/system/ipv6-relay.service.d/rrdp.conf`。环境变量与启动检查中的套接字名须一致。保留 `EnvironmentFile=/etc/rrdp/relay.env` 校验服务端 UID。修改单元后运行 `systemctl daemon-reload`。
 
-`After=rrdp.service` 只约束同时启动时的顺序。两个中继分别管理。即使都未启动，rrdp 也能启动并转发。重建 TAP 后需确认绑定旧接口的客户端已重新连接。中继 JSON 文件由各自服务的重载命令处理。
+`After=rrdp.service` 只约束同时启动时的顺序。两个中继分别管理。即使都未启动，rrdp 也能启动并转发。在委托模式下，IPv4 中继 0.2.9 和 IPv6 中继 0.3.8 会对已启用接口上缺失的注册每两秒重试一次。IPv6 中继重连后会重新发送路由器请求。更新中继程序后，分别重启一次中继服务以加载新版。重建 TAP 后还需确认绑定旧接口的其他客户端已重新连接。中继 JSON 文件由各自服务的重载命令处理。
