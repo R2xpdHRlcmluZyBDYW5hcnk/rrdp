@@ -2,6 +2,7 @@
 # Packaging runs unprivileged. Package installation never auto-enables XDP.
 set -euo pipefail
 cd "$(dirname "$0")"
+bash tests/unit-order.sh
 out=$(realpath -m "${1:-dist}")
 target=$(realpath -m "${CARGO_TARGET_DIR:-target}")
 v=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)
@@ -52,7 +53,7 @@ Architecture: $deb
 Maintainer: rrdp maintainers <maintainers@example.org>
 Section: net
 Priority: optional
-Depends: libc6 (>= 2.34), libgcc-s1, libbpf1 (>= 1.4), libnuma1, systemd, iproute2, curl, coreutils
+Depends: libc6 (>= 2.34), libgcc-s1, libbpf1 (>= 1.4), libnuma1, systemd, iproute2, ethtool, curl, coreutils
 Recommends: policycoreutils
 Description: Rust dual-stack policy routing with DPDK 26.11 ($level, Linux 6.12+)
  Review /etc/rrdp/config.toml before enabling the service.

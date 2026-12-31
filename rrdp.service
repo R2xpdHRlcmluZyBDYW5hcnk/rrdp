@@ -26,7 +26,12 @@ RuntimeDirectoryPreserve=yes
 StateDirectory=rrdp
 StateDirectoryMode=0750
 TimeoutStopSec=8s
+Restart=on-failure
+RestartSec=5s
 UMask=0077
 ProtectHome=yes
 PrivateTmp=yes
 NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -55,3 +55,27 @@ prove("failed replacement retains ingress protection", ordered + [old_pin], Not(
 peer, expected = Ints("peer expected")
 prove("non-root broker rejects root and other UIDs", [expected > 0, peer >= 0],
       And(peer == expected, Or(peer == 0, peer != expected)))
+
+# Both devices are inspected before either one can be modified. An
+# interrupted preparation keeps the physical port down until isolated.
+free0, free1, up0, up1, isolated0, isolated1 = Bools(
+    "free0 free1 up0 up1 isolated0 isolated1")
+preflight = And(free0, free1, Or(Not(up0), isolated0), Or(Not(up1), isolated1))
+prove("no takeover of an active unisolated device", [preflight],
+      Or(And(up0, Not(isolated0)), And(up1, Not(isolated1))))
+renamed, addressed, filtered, checked, raised = Bools(
+    "renamed addressed filtered checked raised")
+order = [Or(Not(b), a) for a, b in zip(
+    [renamed, addressed, filtered, checked], [addressed, filtered, checked, raised])]
+prove("no newly raised raw port before ingress isolation", order,
+      And(raised, Not(And(renamed, addressed, filtered, checked))))
+
+# First matching host firewall verdict, with the configured default on miss.
+wan, offer, matched, allowed, fallback = Bools("wan offer matched allowed fallback")
+take = And(wan, offer)
+permit = If(matched, allowed, fallback)
+to_host = And(take, permit)
+prove("unicast offer cannot override explicit host deny", [matched, Not(allowed)], to_host)
+prove("lease handling never delivers another client's offer", [Not(offer)], to_host)
+prove("permitted offer reaches the host before address assignment", [wan, offer, matched, allowed],
+      Not(to_host))

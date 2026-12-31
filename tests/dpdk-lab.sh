@@ -90,15 +90,20 @@ fi
 for tun in proxy0 gaming0; do ip tuntap add mode tun dev "$tun";ip link set "$tun" up;done
 for i in 1 2; do
     w=eth$i
-    [[ $mode == dpdk ]] && w=wire$i
+    [[ $mode == dpdk && ${CHECK_BOOT:-0} != 1 ]] && w=wire$i
     ip netns add ns$i
     ip link add "$w" address 02:00:00:00:0$i:01 type veth peer name p$i address 02:00:00:00:0$i:02 netns ns$i
-    if [[ $mode == dpdk ]];then
+    if [[ $mode == dpdk && ${CHECK_BOOT:-0} != 1 ]];then
         sysctl -qw net.ipv6.conf."$w".disable_ipv6=1
         tc qdisc add dev "$w" clsact
         tc filter add dev "$w" ingress matchall action drop
     fi
-    ip link set "$w" up
+    if [[ ${CHECK_BOOT:-0} == 1 ]];then
+        [[ $mode == dpdk ]]
+        ip link set "$w" address 02:00:00:00:0$i:05
+    else
+        ip link set "$w" up
+    fi
     ip -n ns$i link set lo up
     ip -n ns$i link set p$i up
     ethtool -K "$w" tx off tso off gso off gro off >/dev/null
@@ -118,6 +123,20 @@ backend="af_packet"
 wire=["wire1","wire2"]
 mac=["02:00:00:00:01:01","02:00:00:00:02:01"]
 EOF
+    if [[ ${CHECK_BOOT:-0} == 1 ]];then
+        echo 'prepare_pci=["veth","veth"]' >> /run/ports.toml
+        # A busy second device must leave the first device untouched.
+        ip link set eth2 up
+        if timeout 8 "$bin" serve /run/test.toml >/run/busy.log 2>&1;then exit 1;fi
+        grep -Eq 'active eth2|in-use port eth2' /run/busy.log
+        test -d /sys/class/net/eth1 && test ! -e /sys/class/net/wire1
+        ip link set eth2 down
+        if [[ ${CHECK_PARTIAL:-0} == 1 ]];then
+            # Simulate interruption after a rename and before filter installation.
+            ip link set eth2 name wire2
+            tc qdisc add dev wire2 clsact
+        fi
+    fi
     taskset -c "${POOL:-4-7}" "$bin" serve /run/test.toml >/run/log 2>&1 &
     rpid=$!
     for i in {1..180};do grep -q 'DPDK ports ready' /run/log && break;kill -0 "$rpid";sleep .05;done
@@ -129,6 +148,9 @@ EOF
     fi
 else
     [[ $mode == ebpf ]]
+fi
+if [[ ${CHECK_NM:-0} == 1 ]];then
+    source tests/boot-nm.sh
 fi
 for i in 1 2;do
     ip link set eth$i up

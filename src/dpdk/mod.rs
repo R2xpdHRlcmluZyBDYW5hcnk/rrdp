@@ -5,6 +5,7 @@ mod idle;
 mod io;
 mod irq;
 mod maps;
+mod prepare;
 use crate::{
     endpoint::words,
     policy::Config,
@@ -24,6 +25,7 @@ struct Ports {
     wire: [String; 2],
     mac: [String; 2],
     backend: Backend,
+    prepare_pci: Option<[String; 2]>,
 }
 #[derive(Deserialize, Copy, Clone, Debug, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -150,6 +152,13 @@ pub(crate) fn run(cfg: &mut Config, args: &str, service: bool) -> Result<()> {
         ports.wire[0] != ports.wire[1] && mac(&ports.mac[0]) != mac(&ports.mac[1]),
         "duplicate ports"
     );
+    if let Some(slots) = &ports.prepare_pci {
+        ensure!(
+            service && ports.backend == Backend::AfPacket,
+            "prepare_pci requires AF_PACKET service mode"
+        );
+        prepare::boot(&names, &ports, slots)?;
+    }
     for i in 0..2 {
         let w = &ports.wire[i];
         ensure!(mac(&ports.mac[i]).is_some(), "invalid MAC");

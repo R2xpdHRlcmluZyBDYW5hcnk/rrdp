@@ -85,6 +85,27 @@ pub(super) fn parse(frame: &[u8]) -> Option<Packet> {
     Some(p)
 }
 
+// A DHCP server may unicast an offer to yiaddr before Linux owns that
+// address. Recognize only BOOTREPLY to this Ethernet client. The DHCP
+// client still validates its transaction ID and the rest of the message.
+pub(super) fn lease_reply(p: &Packet, frame: &[u8]) -> bool {
+    let t = p.key;
+    if (t.af, t.proto, t.sport, t.dport) != (4, 17, 67, 68) {
+        return false;
+    }
+    let Some(udp) = frame.get(p.l4 as usize..) else {
+        return false;
+    };
+    if udp.len() < 248 || read(udp, 4) < 248 || frame.len() < 6 {
+        return false;
+    }
+    let b = &udp[8..];
+    b[..3] == [2, 1, 6]
+        && b[16..20] == t.dst[0].to_ne_bytes()
+        && b[28..34] == frame[..6]
+        && b[236..240] == [99, 130, 83, 99]
+}
+
 // RFC 1624, including unaligned TCP options and IPv4 UDP's disabled checksum.
 fn change(b: &mut [u8], off: usize, value: u16, check: usize, udp: bool) {
     let old = read(b, off);
@@ -202,6 +223,32 @@ pub(super) fn rewrite(b: &mut [u8], p: &Packet, input: &Port, out: &Port, mac: [
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lease_before_address_assignment() {
+        let mut f = [0; 282];
+        f[0] = 2;
+        f[12] = 8;
+        f[14] = 0x45;
+        f[16..18].copy_from_slice(&268u16.to_be_bytes());
+        f[22] = 64;
+        f[23] = 17;
+        f[30] = 10;
+        f[34..40].copy_from_slice(&[0, 67, 0, 68, 0, 248]);
+        f[42..45].copy_from_slice(&[2, 1, 6]);
+        f[58] = 10;
+        f[70] = 2;
+        f[278..].copy_from_slice(&[99, 130, 83, 99]);
+        let p = parse(&f).unwrap();
+        assert!(lease_reply(&p, &f));
+        for index in [35, 37, 39, 42, 43, 44, 58, 70, 278] {
+            let mut bad = f;
+            bad[index] ^= 1;
+            assert!(!parse(&bad).is_some_and(|p| lease_reply(&p, &bad)));
+        }
+        for n in 0..f.len() {
+            assert!(!lease_reply(&p, &f[..n]));
+        }
+    }
     fn csum(b: &[u8]) -> u16 {
         let mut s = b
             .chunks(2)

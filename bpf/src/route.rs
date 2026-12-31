@@ -1236,6 +1236,44 @@ unsafe extern "C" fn untracked(p: *mut Packet) -> i32 {
     1
 }
 
+// A unicast DHCP offer precedes installation of the leased local route.
+// Keep it subject to the normal host firewall, never forward it as transit.
+#[inline(always)]
+unsafe fn lease_reply(s: *mut Skb, p: &Packet) -> bool {
+    if p.input != p.cfg.wan
+        || p.key.af != 4
+        || p.key.proto != 17
+        || p.key.sport != 67
+        || p.key.dport != 68
+        || p.later != 0
+        || p.more != 0
+        || p.l2 != 14
+        || p.length + p.l2 < p.l4 + 248
+    {
+        return false;
+    }
+    let Some(h) = bytes::<42>(s, p.l4) else {
+        return false;
+    };
+    if be(h[4], h[5]) < 248
+        || h[8] != 2
+        || h[9] != 1
+        || h[10] != 6
+        || read!(h, 24, u32) != p.key.dst[0]
+        || bytes::<4>(s, p.l4 + 244) != Some([99, 130, 83, 99])
+    {
+        return false;
+    }
+    let Some(link) = port(p, p.input).as_ref() else {
+        return false;
+    };
+    for i in 0..6 {
+        if h[i + 36] != link.mac[i] {
+            return false;
+        }
+    }
+    true
+}
 #[no_mangle]
 #[link_section = "tcx/ingress"]
 pub unsafe extern "C" fn rr_forward(s: *mut Skb) -> i32 {
@@ -1260,7 +1298,7 @@ pub unsafe extern "C" fn rr_forward(s: *mut Skb) -> i32 {
             return a;
         }
     }
-    let local = local_dst(p);
+    let local = local_dst(p) || lease_reply(s, p);
     p.reply = 0;
     p.host_input = local as u32;
     if local && p.path.kind != 2 {

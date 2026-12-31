@@ -272,6 +272,17 @@ impl Engine {
         p.cfg = self.cfg;
         p.key.zone = p.input as u16;
         let t = p.key;
+        if p.input == p.cfg.wan && packet::lease_reply(&p, frame) {
+            p.host_input = 1;
+            let acl = self.matches(&p, true)?;
+            return Ok(
+                if decision::access(acl.is_some(), acl == Some(1), p.cfg.allow != 0) {
+                    Host
+                } else {
+                    Drop
+                },
+            );
+        }
         let main = self.lookup(t, t.dst, 0)?.unwrap_or_default();
         let local = main.kind == 2;
         if decision::check_source(local, p.cfg.rpf) {

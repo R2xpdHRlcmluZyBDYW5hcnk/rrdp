@@ -2,6 +2,7 @@
 # Build optional protocol engines separately so their service/config ownership is preserved.
 set -euo pipefail
 cd "$(dirname "$0")"
+bash tests/unit-order.sh
 top=$PWD
 out=$(realpath -m "${1:-dist}")
 mkdir -p "$out"
