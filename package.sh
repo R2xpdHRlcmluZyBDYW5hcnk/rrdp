@@ -82,6 +82,11 @@ if [ -z "${DPKG_ROOT:-}" ] && [ -d /run/systemd/system ]; then
     fi
     systemctl daemon-reload
 fi
+if [ -z "${DPKG_ROOT:-}" ] && [ "$DPKG_MAINTSCRIPT_NAME" = prerm ]; then
+    if [ "$1" = remove ] || { [ "$1" = upgrade ] && dpkg --compare-versions "$2" lt 0.3.6-1; }; then
+        /usr/libexec/rrdp/configure-service --restore-rps-labels
+    fi
+fi
 SH
         chmod 755 "$p/DEBIAN/$script"
     done

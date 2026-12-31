@@ -42,6 +42,9 @@ exit 0
 if [ "$1" -eq 0 ] && [ -d /run/systemd/system ]; then
     systemctl stop rrdp.service
 fi
+if [ "$1" -eq 0 ]; then
+    /usr/libexec/rrdp/configure-service --restore-rps-labels || exit 1
+fi
 exit 0
 
 %postun

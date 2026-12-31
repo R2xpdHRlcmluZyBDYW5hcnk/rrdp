@@ -46,6 +46,22 @@ prove('normal migration strictly improves sampled load and respects cooldown',
       [move, gap > 0, dest == best],
       Or(dest >= source, now < until, streak < minimum, best > source - gap))
 
+# A scheduled move takes one vector from a shared CPU to a vacant CPU.
+# Other vector placements and the allowed CPU set stay fixed.
+src_count, dst_count, vector, peer, selected = Ints(
+    'src_count dst_count vector peer selected')
+target_free = And(dst_count == 0, dest < source)
+prove('splitting a shared IRQ CPU strictly reduces collocated vector pairs',
+      [move, gap > 0, target_free, src_count >= 2],
+      (src_count-1)*(src_count-2) + (dst_count+1)*dst_count >=
+      src_count*(src_count-1) + dst_count*(dst_count-1))
+old_cpu, new_cpu, other_cpu = Ints('old_cpu new_cpu other_cpu')
+def assigned(irq, cpu):
+    return If(irq == selected, new_cpu, cpu)
+prove('a single vector migration leaves every other vector in place',
+      [selected == vector, peer != vector, old_cpu != new_cpu],
+      Or(assigned(vector, old_cpu) != new_cpu, assigned(peer, other_cpu) != other_cpu))
+
 # Two successive rules followed by a symbolic suffix. Every condition that
 # was omitted in the configuration is represented by a true predicate.
 src, sport, dst, dport, proto, later = [Bool(k) for k in
@@ -164,6 +180,12 @@ prove('RPS rounded count matches integer implementation', division,
       count != (total + peak / 2) / peak)
 prove('RPS counts fit each class and keep a peak CPU class', division,
       Or(count < 0, count > n, And(total >= peak, count == 0)))
+half = (n + 1) / 2
+bounded = If(count < half, half, If(count > n - 1, n - 1, count))
+retained = If(n == 1, 1, bounded)
+prove('equal-capacity RPS keeps the single CPU or at least half a larger pool',
+      division, Or(retained < 1, retained > n, 2 * retained < n,
+                   And(n > 1, Or(half > n - 1, retained >= n))))
 error = count * peak - total
 prove('RPS mixed class rounding error at most half a slot', division,
       Or(2 * error > peak, 2 * error < -peak))
@@ -216,3 +238,45 @@ prove('lazy choice maintains expiry and occupancy of always-writing model', [],
       Or(And(idle != zero, prior_stamp != commit_t),
          (prior_stamp == zero) != (commit_t == zero),
          needs_choice(prior_stamp, t2) != needs_choice(commit_t, t2)))
+
+# Each ingress cursor has its own lock. A claim and the subsequent slot
+# commit are separate: a race can consume a ticket but never publish twice.
+ticket, length = Ints('ticket length')
+cycle = [length >= 1, length <= 65536, ticket >= 0, ticket < length]
+after = If(ticket + 1 < length, ticket + 1, 0)
+prove('ticket advances or wraps within the immutable table', cycle,
+      Or(after < 0, after >= length, And(length > 1, after == ticket),
+         (after == 0) != (ticket == length - 1)))
+permanent = BitVecVal(1, 64)
+mark, assigned = step(last, old, permanent, c1)
+prove('permanent marker needs no clock sample', [idle == zero],
+      Or(mark == zero, assigned != If(last == zero, c1, old),
+         needs_choice(mark, t2)))
+
+# Let scaled = 2*choices*prefix. The rounded prefix boundary end is the
+# Euclidean quotient of (scaled + total - 1) by (2*total). Show that it
+# includes exactly the tickets whose midpoint is strictly below prefix.
+scaled, total, boundary, index = Ints('scaled total boundary index')
+quotient = [total > 0, scaled >= 0, index >= 0,
+            2*total*boundary <= scaled + total - 1,
+            scaled + total - 1 < 2*total*(boundary+1)]
+prove('interleaving keeps the exact stratified CPU quotas', quotient,
+      (index < boundary) != ((2*index+1)*total < scaled))
+prove('prefix arithmetic fits u64 for at most 2^32 distinct CPUs',
+      [total > 0, total <= 10000 * 2**32, scaled <= 2 * 65536 * total],
+      scaled + total >= 2**64)
+
+# Model the projection of one validated session into the fields consumed
+# by forwarding. This assumes the same live map record throughout track().
+reply = Bool('tracked_reply')
+session = Ints('generation nat output ip port')
+original = Ints('zone source sport')
+copied = list(session)
+for i, src in enumerate(original):
+    copied[i+2] = If(reply, src, copied[i+2])
+projected = [session[0], session[1],
+             If(reply, original[0], session[2]),
+             If(reply, original[1], session[3]),
+             If(reply, original[2], session[4])]
+prove('session projection retains fragment identity and translation in both directions',
+      [], Or(*[a != b for a,b in zip(copied, projected)]))

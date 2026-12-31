@@ -128,7 +128,9 @@ impl Adaptive {
         self.candidate = None;
     }
 
-    pub fn observe(&mut self, load: &Busy, now: Duration) -> Option<Set> {
+    // Keep measuring pressure during traffic, but never commit a new
+    // receive mask until all observed interfaces have an idle interval.
+    pub fn observe(&mut self, load: &Busy, now: Duration, quiet: bool) -> Option<Set> {
         if !load.keys().eq(self.pool.iter()) || load.values().any(|&v| v > 10000) {
             self.reset_samples();
             return None;
@@ -144,6 +146,7 @@ impl Adaptive {
             now < self.until,
             target.is_subset(&self.pool),
             !target.is_empty(),
+            quiet,
         );
         if ready {
             self.candidate = None;
@@ -185,20 +188,40 @@ mod tests {
     }
 
     #[test]
+    fn pressure_is_sampled_in_traffic_but_only_applied_in_a_gap() {
+        let mut a = Adaptive::new((4..8).map(|c| (c, 1024)).collect(), 1000);
+        let hot = Busy::from([(4, 9500), (5, 1000), (6, 1000), (7, 1000)]);
+        for t in 0..10 {
+            assert_eq!(a.observe(&hot, seconds(t), false), None);
+        }
+        let target = a.observe(&hot, seconds(10), true).unwrap();
+        assert_eq!(target, Set::from([5, 6, 7]));
+        a.committed(target, seconds(10));
+        let shifted = Busy::from([(4, 1000), (5, 9500), (6, 1000), (7, 1000)]);
+        for t in 11..20 {
+            assert_eq!(a.observe(&shifted, seconds(t), false), None);
+        }
+        assert_eq!(
+            a.observe(&shifted, seconds(20), true),
+            Some(Set::from([4, 6, 7]))
+        );
+    }
+
+    #[test]
     fn hot_core_requires_confirmation_and_cooling_down() {
         let mut a = Adaptive::new((4..8).map(|c| (c, 1024)).collect(), 30000);
         let hot = Busy::from([(4, 9000), (5, 1000), (6, 1000), (7, 1000)]);
-        assert_eq!(a.observe(&hot, seconds(1)), None);
-        assert_eq!(a.observe(&Busy::new(), seconds(2)), None);
-        assert_eq!(a.observe(&hot, seconds(3)), None);
-        let picked = a.observe(&hot, seconds(4)).unwrap();
+        assert_eq!(a.observe(&hot, seconds(1), true), None);
+        assert_eq!(a.observe(&Busy::new(), seconds(2), true), None);
+        assert_eq!(a.observe(&hot, seconds(3), true), None);
+        let picked = a.observe(&hot, seconds(4), true).unwrap();
         assert_eq!(picked, Set::from([5, 6, 7]));
         a.committed(picked, seconds(4));
         let cool = (4..8).map(|c| (c, 1000)).collect();
         for t in 5..34 {
-            assert_eq!(a.observe(&cool, seconds(t)), None);
+            assert_eq!(a.observe(&cool, seconds(t), true), None);
         }
-        assert_eq!(a.observe(&cool, seconds(34)), Some((4..8).collect()));
+        assert_eq!(a.observe(&cool, seconds(34), true), Some((4..8).collect()));
     }
 
     #[test]
@@ -210,8 +233,8 @@ mod tests {
             30000,
         );
         let even = (0..8).map(|c| (c, 1000)).collect();
-        assert_eq!(a.observe(&even, seconds(1)), None);
-        let picked = a.observe(&even, seconds(2)).unwrap();
+        assert_eq!(a.observe(&even, seconds(1), true), None);
+        let picked = a.observe(&even, seconds(2), true).unwrap();
         assert_eq!(picked, Set::from([0, 1, 4, 5, 6, 7]));
         a.committed(picked, seconds(2));
         a.average.insert(0, 1499);
@@ -232,6 +255,53 @@ mod tests {
         assert_eq!(a.target(), Set::from([1, 5, 7]));
         a.average = a.pool.iter().map(|&c| (c, 100)).collect();
         assert_eq!(a.target(), a.pool);
+    }
+
+    #[test]
+    fn variable_pool_sizes_cover_sparse_masks_and_single_cpu_fallback() {
+        for n in [1u32, 2, 3, 4, 5, 8, 12, 16, 31, 32, 33, 64, 65, 128, 256] {
+            let cpus: Set = (0..n).map(|i| 3 * i + 1).collect();
+            let mut a = Adaptive::new(cpus.iter().map(|&c| (c, 1024)).collect(), 100);
+            let load: Busy = cpus
+                .iter()
+                .map(|&c| (c, if c == 1 { 9600 } else { 100 }))
+                .collect();
+            assert!(a.observe(&load, seconds(0), false).is_none());
+            let target = a.observe(&load, seconds(1), true);
+            if n == 1 {
+                assert_eq!(target, None);
+                assert_eq!(a.active, cpus);
+                continue;
+            }
+            let selected = target.unwrap();
+            assert_eq!(
+                selected,
+                cpus.difference(&Set::from([1])).copied().collect()
+            );
+            let words = crate::device::rps_mask(&selected);
+            let decoded: Set = words
+                .split(',')
+                .rev()
+                .enumerate()
+                .flat_map(|(i, word)| {
+                    let v = u32::from_str_radix(word, 16).unwrap();
+                    (0..32)
+                        .filter(move |j| v & (1 << j) != 0)
+                        .map(move |j| 32 * i as u32 + j)
+                })
+                .collect();
+            assert_eq!(decoded, selected);
+            a.committed(selected, seconds(1));
+            let idle: Busy = cpus.iter().map(|&c| (c, 100)).collect();
+            let mut restored = None;
+            for t in 2..10 {
+                restored = a.observe(&idle, seconds(t), true);
+                if restored.is_some() {
+                    break;
+                }
+            }
+            assert_eq!(restored, Some(cpus));
+        }
     }
 
     #[test]

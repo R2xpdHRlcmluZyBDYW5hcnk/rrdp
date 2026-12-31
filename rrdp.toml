@@ -1,5 +1,5 @@
 # The service reads this top-level setting at startup. DPDK needs ports.toml.
-forwarding = "dpdk"
+forwarding = "kernel"
 # Runtime configuration. CPU lists are constrained by the effective affinity.
 # auto 使用服务进程的全部有效在线 CPU。可用 "4-6" 或 "4,6,7" 再缩小范围。
 [monitor]
@@ -24,9 +24,9 @@ enabled = true
 interfaces = ["eth0", "eth1"]
 # rps 按 monitor.cpus 设置每个接收队列，不挂载 XDP。
 # generic 使用通用 XDP。native 要求驱动支持 redirect。以下权重和桶参数仅用于 XDP。
-mode = "generic"
-# 仅用于 rps。启用后按核心算力和负载调整参与集合，可能改变已有连接的接收核心。
-rps_adaptive = false
+mode = "rps"
+# 持续采样各核负载，等接收计数稳定后再调整 RPS 集合。硬中断可独立迁移。
+rps_adaptive = true
 rps_cooldown_ms = 30000
 # 只让负载不超过最闲核加此差值的核心接收新分配，按剩余容量加权。
 slack_points = 20

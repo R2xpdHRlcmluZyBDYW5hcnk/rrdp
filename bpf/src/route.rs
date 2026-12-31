@@ -515,18 +515,27 @@ unsafe extern "C" fn track(p: *mut Packet) -> i32 {
         zone: p.input as u16,
         ..flip(p.key)
     };
+    // Keep the RCU-protected session from the reverse lookup. Repeating
+    // the hash lookup on every reply can also return a different record.
+    let mut f = ptr::null_mut();
     if let Some(r) = rr_reverse.get(&wire).as_ref() {
-        let f = rr_ct.get(&r.key);
-        if !f.is_null() && (*f).generation == r.generation && (*f).expires > p.now {
+        let candidate = rr_ct.get(&r.key);
+        if !candidate.is_null()
+            && (*candidate).generation == r.generation
+            && (*candidate).expires > p.now
+        {
             copy_words(&mut key, &r.key);
             gen = r.generation;
             p.reply = 1;
+            f = candidate;
         }
     }
     if p.reply == 0 && p.host_input != 0 {
         return 0;
     }
-    let f = rr_ct.get(&key);
+    if p.reply == 0 {
+        f = rr_ct.get(&key);
+    }
     if f.is_null()
         || (*f).expires <= p.now
         || ((*f).state == 5 && p.reply == 0 && p.flags == 2)
@@ -591,11 +600,18 @@ unsafe extern "C" fn track(p: *mut Packet) -> i32 {
             (*f).expires = expiry(p, next)
         }
     }
-    copy_words(&mut p.flow, f);
+    // Forwarding only needs the translation, output and fragment identity.
+    // Leave the shared session's mutable timer/state out of the scratch copy.
+    p.flow.generation = (*f).generation;
+    p.flow.nat = (*f).nat;
     if p.reply != 0 {
         p.flow.out = key.zone as u32;
         p.flow.xip = key.src;
         p.flow.xport = key.sport as u32;
+    } else {
+        p.flow.out = (*f).out;
+        copy_words(&mut p.flow.xip, ptr::addr_of!((*f).xip));
+        p.flow.xport = (*f).xport;
     }
     1
 }

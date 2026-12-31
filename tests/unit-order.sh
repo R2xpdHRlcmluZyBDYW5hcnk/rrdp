@@ -2,6 +2,7 @@
 # Stop, restart and activation must be independent in both package families.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+bash tests/rps-policy.sh
 grep -qx 'UnsetEnvironment=JOURNAL_STREAM' rrdp.service
 grep -qx 'MemoryMax=50%' rrdp.service
 grep -qx 'MemoryHigh=45%' rrdp.service

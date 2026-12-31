@@ -4,15 +4,17 @@
 
 ## 安装准备
 
-发行包面向支持 BPF、TCX、bpffs 和 cgroup v2 的 Linux 6.12 及以上版本。处理器须为 ARM64 或支持 x86-64-v3。先对照 `SHA256SUMS` 校验安装包。在 ARM64 上可用 `apt install ./rrdp_0.3.5-1_arm64.deb` 或 `dnf install ./rrdp-0.3.5-1.arm64.rpm` 安装。首次安装后需要手动启用服务。升级保留已修改的配置，不会自动重启旧进程。
+发行包面向支持 BPF、TCX、bpffs 和 cgroup v2 的 Linux 6.12 及以上版本。处理器须为 ARM64 或支持 x86-64-v3。先对照 `SHA256SUMS` 校验安装包。在 ARM64 上可用 `apt install ./rrdp_0.3.6-1_arm64.deb` 或 `dnf install ./rrdp-0.3.6-1.arm64.rpm` 安装。首次安装后需要手动启用服务。升级保留已修改的配置，不会自动重启旧进程。
 
 主服务使用专用账户 `rrdp` 和 `NoNewPrivileges=yes`，保留网络、BPF、性能监测及访问 IRQ 文件所需的 Linux capabilities。安装时创建账户、`/etc/rrdp` 和 `/var/lib/rrdp`。配置文件属主和属组为 `root:rrdp`，权限为 `0640`。已有 GeoIP 数据库需要允许服务账户读取。随包文档和样例位于 `/usr/share/doc/rrdp`。
 
 启用 SELinux 时，安装脚本通过 `semodule` 加载 `/usr/share/selinux/packages/rrdp.cil`，用 `restorecon` 恢复文件标签。模块面向 Debian default 策略。启动后通过 `ps -eZ` 检查进程域 `rrdp_t`，并查看 AVC 拒绝记录。发行包不带 permissive 例外。默认中继套接字上下文为空。
 
+在 SELinux 系统上，安装程序按当前物理网卡的接收队列生成本机策略，只给这些队列的 `rps_cpus` 文件设置 `rrdp_rps_t` 标签。服务对普通 `sysfs_t` 文件仍只有读取权限。更换或重命名网卡、增加队列后，以 root 运行 `/usr/libexec/rrdp/configure-service` 刷新本机路径。刷新标签无需重启服务。
+
 ## 选择转发模式
 
-[安装模板](../rrdp.toml) 默认选择 DPDK，允许两端发起新连接。接入外网前请查看[单向防火墙示例](../examples/one-way.toml)，同步修改主配置及规则中的接口名。使用 GeoIP 规则时，需要在 DNS 和互联网可用时准备好缓存。
+[安装模板](../rrdp.toml) 默认选择内核转发和自适应 RPS，允许两端发起新连接。接入外网前请查看[单向防火墙示例](../examples/one-way.toml)，同步修改主配置及规则中的接口名。使用 GeoIP 规则时，需要在 DNS 和互联网可用时准备好缓存。
 
 ```sh
 rrdp check /etc/rrdp/config.toml

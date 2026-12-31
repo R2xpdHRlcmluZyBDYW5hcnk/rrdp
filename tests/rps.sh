@@ -5,7 +5,7 @@ set -euo pipefail
 source tests/route-lab.sh
 sysctl -qw net.ipv4.ip_forward=0 net.ipv6.conf.all.forwarding=0
 sed -i -e '/^\[routing\]$/a rules = []' -e 's/^cpus = .*/cpus = "4,6-7"/' \
-    -e 's/^mode = .*/mode = "rps"/' -e 's/^interfaces = .*/interfaces = ["eth1","eth2","late0"]/' /run/test.toml
+    -e 's/^rps_adaptive = .*/rps_adaptive = false/' -e 's/^interfaces = .*/interfaces = ["eth1","eth2","late0"]/' /run/test.toml
 sed 's/eth0/eth2/g' examples/one-way.toml >>/run/test.toml
 q1=/sys/class/net/eth1/queues/rx-0/rps_cpus
 q2=/sys/class/net/eth2/queues/rx-0/rps_cpus

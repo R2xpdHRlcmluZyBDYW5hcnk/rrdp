@@ -52,10 +52,10 @@ verus! {
         (capacity as u64) * (idle as u64)
     }
 
-    pub fn rps_ready(repeated:bool,changed:bool,cooling:bool,subset:bool,nonempty:bool) -> (ok:bool)
-        ensures ok == (repeated && changed && !cooling && subset && nonempty),
+    pub fn rps_ready(repeated:bool,changed:bool,cooling:bool,subset:bool,nonempty:bool,quiet:bool) -> (ok:bool)
+        ensures ok == (repeated && changed && !cooling && subset && nonempty && quiet),
     {
-        repeated && changed && !cooling && subset && nonempty
+        repeated && changed && !cooling && subset && nonempty && quiet
     }
 
     pub fn rps_owned(matches_live:bool,staged:bool,matches_next:bool) -> (ok:bool)

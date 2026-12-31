@@ -24,6 +24,15 @@ struct Stats {
 map!(rf_settings, u32, Settings, 2, 1);
 map!(rf_counts, u32, Stats, 6, 1);
 map!(rf_choices, u32, u32, 2, 1);
+#[repr(C)]
+struct Cursor {
+    lock: bpf_spin_lock,
+    next: u32,
+}
+// Shard tickets by ingress, so alternating SYN/SYN-ACK packets don't
+// consume alternating halves of the same CPU schedule. Colliding ports
+// share a cursor only. The slot still owns the assignment.
+map!(rf_cursor, u32, Cursor, 2, 64);
 map!(rf_slots, u32, Bucket, 2, 1);
 map!(rf_cpus, u32, u32, 16, 1);
 const PASS: u32 = 2;
@@ -120,8 +129,8 @@ pub unsafe extern "C" fn router_route(ctx: *mut xdp_md) -> u32 {
         s.passed += 1;
         return PASS;
     }
-    let now = bpf_ktime_get_ns();
     let idle = c.idle;
+    let now = if idle == 0 { 1 } else { bpf_ktime_get_ns() };
     let choices = c.choices;
     let lock = &raw mut (*bucket).lock;
     bpf_spin_lock(lock);
@@ -131,7 +140,19 @@ pub unsafe extern "C" fn router_route(ctx: *mut xdp_md) -> u32 {
         // Helpers are forbidden under a BPF spin lock. Another CPU may
         // have refreshed the bucket before we reacquire it.
         bpf_spin_unlock(lock);
-        let selected = rf_choices.get(&(bpf_get_prandom_u32() % choices));
+        let cursor = rf_cursor.get(&((*ctx).ingress_ifindex & 63));
+        if cursor.is_null() {
+            s.passed += 1;
+            return PASS;
+        }
+        // Never nest locks. A racing first packet may consume an extra
+        // ticket, but only the winner can publish the slot's destination.
+        let gate = &raw mut (*cursor).lock;
+        bpf_spin_lock(gate);
+        let ticket = (*cursor).next;
+        (*cursor).next = if ticket + 1 < choices { ticket + 1 } else { 0 };
+        bpf_spin_unlock(gate);
+        let selected = rf_choices.get(&ticket);
         if selected.is_null() {
             s.passed += 1;
             return PASS;

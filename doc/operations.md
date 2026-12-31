@@ -4,15 +4,17 @@
 
 ## Before installation
 
-The packages target Linux 6.12 or newer with BPF, TCX, bpffs and cgroup v2. The CPU must support ARM64 or x86-64-v3. Install the matching package with `apt install ./rrdp_0.3.5-1_arm64.deb` or `dnf install ./rrdp-0.3.5-1.arm64.rpm` on ARM64. Verify the checksum against `SHA256SUMS` first. A new installation leaves activation to the administrator. Upgrades preserve edited configuration and do not automatically restart the old daemon.
+The packages target Linux 6.12 or newer with BPF, TCX, bpffs and cgroup v2. The CPU must support ARM64 or x86-64-v3. Install the matching package with `apt install ./rrdp_0.3.6-1_arm64.deb` or `dnf install ./rrdp-0.3.6-1.arm64.rpm` on ARM64. Verify the checksum against `SHA256SUMS` first. A new installation leaves activation to the administrator. Upgrades preserve edited configuration and do not automatically restart the old daemon.
 
 The service runs as `rrdp` with `NoNewPrivileges=yes` and capabilities for networking, BPF, performance monitoring and access to IRQ files. The installer creates the account, `/etc/rrdp` and `/var/lib/rrdp`. Keep configuration files owned by `root:rrdp` with mode `0640`. Check the service can read any existing GeoIP database. Packaged examples and guides are in `/usr/share/doc/rrdp`.
 
 On SELinux systems the installer uses `semodule` and `restorecon` to load `/usr/share/selinux/packages/rrdp.cil` and label files. The policy targets Debian’s default policy. Check for `rrdp_t` with `ps -eZ` and inspect AVC denials after startup. The package ships without a permissive exception. The default relay socket context is empty.
 
+On SELinux hosts the installer derives labels from the physical RX queues present at installation. Only their `rps_cpus` files receive the `rrdp_rps_t` label. The daemon retains read-only access to ordinary `sysfs_t` files. After replacing or renaming a NIC or adding queues, rerun `/usr/libexec/rrdp/configure-service` as root to refresh the local paths. No service restart is needed to refresh labels.
+
 ## Choose a packet path
 
-The packaged [main template](../rrdp.toml) selects DPDK and allows new connections on both sides. Before exposing a WAN, review the [firewall example](../examples/one-way.toml). Edit interface names in the main file and in each rule. If GeoIP rules are present, populate the cache while DNS and Internet access work.
+The packaged [main template](../rrdp.toml) selects kernel forwarding with adaptive RPS and allows new connections on both sides. Before exposing a WAN, review the [firewall example](../examples/one-way.toml). Edit interface names in the main file and in each rule. If GeoIP rules are present, populate the cache while DNS and Internet access work.
 
 ```sh
 rrdp check /etc/rrdp/config.toml

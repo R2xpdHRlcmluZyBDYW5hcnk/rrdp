@@ -232,9 +232,9 @@ fn monitor(cfg: &mut Config, mode: &str, reload: Option<&reload::Server>) -> Res
             if !rps_ready {
                 quiet = adaptive::RxQuiet::default();
                 planner.reset_samples();
-            } else if !quiet.sample(&dev.ports) {
-                planner.reset_samples();
-            } else if let Some(selection) = planner.observe(&busy, start.elapsed()) {
+            } else if let Some(selection) =
+                planner.observe(&busy, start.elapsed(), quiet.sample(&dev.ports))
+            {
                 ensure!(cfg.cpus()? == pool, "CPU set changed during RPS selection");
                 match journal.remap_rps(&selection) {
                     Ok(()) => planner.committed(selection, start.elapsed()),

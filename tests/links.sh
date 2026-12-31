@@ -4,6 +4,7 @@ set -euo pipefail
 source tests/route-lab.sh
 ip tuntap del mode tun dev alt0
 sed -i -e '/^\[irq\]/,/^\[flow\]/s/^enabled = false/enabled = true/' \
+       -e 's/^mode = .*/mode = "generic"/' \
        -e 's/^interfaces = .*/interfaces = ["eth1","eth2","late0"]/' /run/test.toml
 cat >>/run/test.toml <<'EOF'
 [[routing.rules]]

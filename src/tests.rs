@@ -3,18 +3,22 @@ use std::time::Duration;
 
 #[test]
 fn service_backend_is_explicit() {
-    let cfg = TEMPLATE.replace("forwarding = \"dpdk\"", "");
-    assert_eq!(
-        Config::parse(TEMPLATE).unwrap().forwarding,
-        Forwarding::Dpdk
-    );
+    let cfg = TEMPLATE.replace("forwarding = \"kernel\"", "");
+    let defaults = Config::parse(TEMPLATE).unwrap();
+    assert_eq!(defaults.forwarding, Forwarding::Kernel);
+    assert!(defaults.irq.enabled && defaults.flow.enabled && defaults.flow.rps_adaptive);
+    assert_eq!(defaults.flow.mode, Mode::Rps);
     assert_eq!(Config::parse(&cfg).unwrap().forwarding, Forwarding::Kernel);
     assert_eq!(
-        Config::parse(&format!("forwarding=\"kernel\"\n{cfg}"))
+        Config::parse(&format!("forwarding=\"dpdk\"\n{cfg}"))
             .unwrap()
             .forwarding,
-        Forwarding::Kernel
+        Forwarding::Dpdk
     );
+    for (value, mode) in [("generic", Mode::Generic), ("native", Mode::Native)] {
+        let explicit = TEMPLATE.replace("mode = \"rps\"", &format!("mode = \"{value}\""));
+        assert_eq!(Config::parse(&explicit).unwrap().flow.mode, mode);
+    }
     assert!(Config::parse(&format!("forwarding=\"other\"\n{cfg}")).is_err());
 }
 
@@ -30,8 +34,8 @@ fn rps_word_order_and_cpu_sets() {
         "00000002,80000003,80000001"
     );
     assert_eq!(rps_mask(&list("4,6-7").unwrap()), "000000d0");
-    let rps = TEMPLATE.replace("mode = \"generic\"", "mode = \"rps\"");
-    assert_eq!(Config::parse(&rps).unwrap().flow.mode, Mode::Rps);
+    let fixed = TEMPLATE.replace("rps_adaptive = true", "rps_adaptive = false");
+    assert!(!Config::parse(&fixed).unwrap().flow.rps_adaptive);
 }
 
 #[test]
@@ -79,6 +83,59 @@ fn strict_config() {
         assert!(Config::parse(&bad).is_err());
     }
     assert!(Config::parse(&TEMPLATE.replace("eth0", "../x")).is_err());
+}
+#[test]
+fn active_vectors_split_then_follow_load_within_the_pool() {
+    let mut cfg = Config::parse(TEMPLATE).unwrap().irq;
+    cfg.consecutive = 2;
+    cfg.cooldown_ms = 1000;
+    let mut links = Links::new();
+    for (irq, cpu) in [(1, 4), (2, 4), (3, 5)] {
+        links.insert(
+            irq,
+            Binding {
+                dev: format!("eth{irq}"),
+                index: irq,
+                irq,
+                cpu,
+                pool: Set::from([4, 5, 6, 7]),
+                up: true,
+            },
+        );
+    }
+    let active = Set::from([1, 2, 3]);
+    let hot = Busy::from([(4, 7000), (5, 9500), (6, 1500), (7, 3000)]);
+    let mut d = Decision::default();
+    assert!(d
+        .decide(&cfg, &links, &active, &hot, Duration::ZERO)
+        .is_none());
+    let (irq, dst) = d
+        .decide(&cfg, &links, &active, &hot, Duration::from_secs(1))
+        .unwrap();
+    assert_eq!((irq.cpu, dst), (4, 6));
+    links.get_mut(&irq.irq).unwrap().cpu = dst;
+    let shifted = Busy::from([(4, 100), (5, 200), (6, 9500), (7, 1500)]);
+    for ms in [1500, 2000] {
+        assert!(d
+            .decide(&cfg, &links, &active, &shifted, Duration::from_millis(ms))
+            .is_none());
+    }
+    let (second, dst) = d
+        .decide(&cfg, &links, &active, &shifted, Duration::from_secs(3))
+        .unwrap();
+    assert_eq!((second.irq, dst), (irq.irq, 7));
+    let only = Links::from([(
+        1,
+        Binding {
+            pool: Set::from([4]),
+            ..links[&1].clone()
+        },
+    )]);
+    for s in 4..8 {
+        assert!(d
+            .decide(&cfg, &only, &active, &hot, Duration::from_secs(s))
+            .is_none());
+    }
 }
 #[test]
 fn all_irq_order_classes() {
@@ -195,6 +252,55 @@ fn new_slot_weights() {
         choices(&Busy::from([(2, 10000)]), &cfg).unwrap(),
         vec![2; cfg.choices as usize]
     );
+}
+
+#[test]
+fn interleaved_choices_preserve_quotas() {
+    let mut cfg = Config::parse(TEMPLATE).unwrap().flow;
+    for load in [
+        Busy::from([(1, 0), (4, 0), (7, 0), (9, 0)]),
+        Busy::from([(0, 9999), (32, 10000), (65, 9998)]),
+        Busy::from([(0, 0), (2, 2000), (7, 2001), (21, 8700)]),
+    ] {
+        for slack in [0, 20, 100] {
+            cfg.slack_points = slack;
+            let floor = *load.values().min().unwrap();
+            let mut total = 0u64;
+            let mut prefixes = Vec::new();
+            for (&cpu, &busy) in &load {
+                if busy <= floor + 100 * slack {
+                    total += u64::from((10000 - busy).max(1));
+                    prefixes.push((total, cpu));
+                }
+            }
+            for n in [1, 2, 3, 7, 16, 255, 256, 65536] {
+                cfg.choices = n;
+                let mut got = choices(&load, &cfg).unwrap();
+                got.sort_unstable();
+                let expected = (0..u64::from(n))
+                    .map(|i| {
+                        let needle = (2 * i + 1) * total / (2 * u64::from(n));
+                        prefixes.iter().find(|(end, _)| *end > needle).unwrap().1
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(got, expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn equal_capacity_spreads_each_cycle_across_sparse_cpus() {
+    let mut cfg = Config::parse(TEMPLATE).unwrap().flow;
+    for count in 1..=32 {
+        let load: Busy = (0..count).map(|n| (3 * n + 1, 1200)).collect();
+        cfg.choices = count * 7;
+        let schedule = choices(&load, &cfg).unwrap();
+        let cpus: Vec<_> = load.keys().copied().collect();
+        for chunk in schedule.chunks(count as usize) {
+            assert_eq!(chunk, cpus);
+        }
+    }
 }
 
 #[test]

@@ -213,8 +213,15 @@ mod tests {
         next.irq.cooldown_ms += 1;
         assert!(compatible(&live, &next).is_err());
         next.irq = live.irq.clone();
-        next.forwarding = Forwarding::Kernel;
+        next.flow.rps_adaptive = !live.flow.rps_adaptive;
         assert!(compatible(&live, &next).is_err());
+        next.flow = live.flow.clone();
+        next.forwarding = match live.forwarding {
+            Forwarding::Kernel => Forwarding::Dpdk,
+            Forwarding::Dpdk => Forwarding::Kernel,
+        };
+        assert!(compatible(&live, &next).is_err());
+        assert!(compatible(&next, &live).is_err());
     }
 
     #[test]

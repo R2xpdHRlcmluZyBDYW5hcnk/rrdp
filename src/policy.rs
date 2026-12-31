@@ -277,24 +277,29 @@ impl Sample {
     }
 }
 
-// Deterministic stratified sampling of remaining CPU capacity. The XDP
-// program chooses an index only for an unassigned (or idle) slot.
+// Keep the stratified quotas, but spread each CPU's tickets evenly over
+// the cycle. Short bursts of new connections should not all hit one CPU.
 pub fn choices(load: &Busy, f: &Flow) -> Result<Vec<u32>> {
     let floor = *load.values().min().context("no valid load")?;
-    let mut sum = 0u64;
-    let mut prefixes = Vec::new();
-    for (&c, &v) in load {
-        if crate::rules::eligible(v, floor, f.slack_points) {
-            sum += u64::from((10000 - v).max(1));
-            prefixes.push((sum, c));
+    let eligible = load.iter().filter_map(|(&cpu, &busy)| {
+        crate::rules::eligible(busy, floor, f.slack_points)
+            .then_some((cpu, u64::from((10000 - busy).max(1))))
+    });
+    let total: u64 = eligible.clone().map(|(_, w)| w).sum();
+    let mut tickets = Vec::with_capacity(f.choices as usize);
+    let mut prefix = 0;
+    for (cpu, weight) in eligible {
+        prefix += weight;
+        // Count midpoints (2*i + 1)*total < 2*choices*prefix. A tie
+        // belongs to the next CPU, as in the original prefix search.
+        let end = (2 * u64::from(f.choices) * prefix + total - 1) / (2 * total);
+        let quota = end - tickets.len() as u64;
+        for i in 0..quota {
+            tickets.push((((2 * i + 1) << 32) / quota, cpu));
         }
     }
-    Ok((0..f.choices)
-        .map(|i| {
-            let needle = ((2 * i as u64 + 1) * sum) / (2 * f.choices as u64);
-            prefixes[prefixes.partition_point(|(p, _)| *p <= needle)].1
-        })
-        .collect())
+    tickets.sort_unstable();
+    Ok(tickets.into_iter().map(|(_, cpu)| cpu).collect())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Ord, PartialOrd)]
@@ -359,10 +364,18 @@ impl Decision {
                 n,
                 cfg.consecutive,
             ) {
-                moves.push((source - cost, source, irq, d));
+                // A single vector cannot be split. Relieve CPUs receiving
+                // multiple active vectors before moving isolated ones.
+                let shared = links.values().any(|other| {
+                    other.irq != irq
+                        && other.up
+                        && other.cpu == b.cpu
+                        && active.contains(&other.irq)
+                });
+                moves.push((shared, source - cost, source, irq, d));
             }
         }
-        let (_, _, irq, d) = moves.into_iter().max()?;
+        let (_, _, _, irq, d) = moves.into_iter().max()?;
         self.streaks.clear();
         self.until = now.saturating_add(Duration::from_millis(cfg.cooldown_ms));
         Some((links[&irq].clone(), d))

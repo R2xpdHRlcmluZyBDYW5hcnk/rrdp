@@ -14,6 +14,7 @@ streams=${STREAMS:-1}
 [[ $streams == 1 || $streams == 1000 ]]
 sysctl -qw net.ipv4.ip_forward=0 net.ipv6.conf.all.forwarding=0
 sed -i -e '/^\[routing\]$/a rules = []' -e 's/^cpus = .*/cpus = "4-7"/' \
+    -e 's/^mode = .*/mode = "generic"/' -e 's/^rps_adaptive = .*/rps_adaptive = false/' \
     -e 's/^idle_ms = .*/idle_ms = 300000/' -e 's/^masquerade4 = true/masquerade4 = false/' /run/test.toml
 sed 's/eth0/eth2/g' examples/one-way.toml >>/run/test.toml
 sed '/^\[flow\]/,/^\[routing\]/s/^enabled = true/enabled = false/' /run/test.toml >/run/off.toml

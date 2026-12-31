@@ -15,7 +15,7 @@
 
 ## Reading the configuration
 
-The service reads [`config.toml`](../rrdp.toml) at startup. [The full example](../examples/rrdp-full.toml) contains every main field in one valid file. Its policy, log level, RPS settings and relay listener deliberately differ from the installed template. The example uses documentation addresses and requires a GeoIP cache. A rule targeting `tun0` will drop matching traffic while that exit is absent.
+The service reads [`config.toml`](../rrdp.toml) at startup. [The full example](../examples/rrdp-full.toml) contains every main field in one valid file. Its forwarding mode, policy, log level and relay listener deliberately differ from the installed template. The example uses documentation addresses and requires a GeoIP cache. A rule targeting `tun0` will drop matching traffic while that exit is absent.
 
 `rrdp check /etc/rrdp/config.toml` checks TOML syntax and policy constraints. It does not read `ports.toml` or the relay JSON files, open devices, check CPU availability or download data. Use [reload or restart](operations.md#changes) to apply edits. Kernel network events and GeoIP updates are handled while running.
 
@@ -25,7 +25,7 @@ The middle column shows the shipped value where one exists, otherwise a valid ex
 
 | Field | Template or example | Meaning |
 | --- | --- | --- |
-| `forwarding`? | `"dpdk"` | `"dpdk"` needs a DPDK build, routing and a sibling `ports.toml`. Omitting the key selects `"kernel"` for older configurations. Place it before the first table. |
+| `forwarding`? | `"kernel"` | `"dpdk"` needs a DPDK build, routing and a sibling `ports.toml`. Omitting the key selects `"kernel"` for older configurations. Place it before the first table. |
 | `monitor` | `[monitor]` | CPU pool, sampling and diagnostics. |
 | `irq` | `[irq]` | Migration of eligible network interrupts. |
 | `flow` | `[flow]` | Kernel receive steering. This table is also validated in DPDK mode. |
@@ -74,7 +74,9 @@ Port preparation runs before the network manager. A conflicting name, active unp
 | `verify_attempts` | `10` | Positive limit on readback attempts after an affinity write. |
 | `verify_interval_ms` | `25` | Positive interval between readback attempts, in milliseconds. |
 
-A move needs both thresholds. A target already handling another managed active interrupt is excluded. For example, a busy CPU at 70% and a free candidate at 45% satisfy the template thresholds. A candidate at 55% does not. Each decision selects at most one move.
+A move needs both thresholds. A target already handling another managed active interrupt is excluded. For example, a busy CPU at 70% and a free candidate at 45% satisfy the template thresholds. A candidate at 55% does not. Each decision selects at most one move. Among eligible moves, the scheduler first separates active IRQs that share a CPU.
+
+A single interrupt vector moves as a unit. Its effective CPU can change again after the cooldown when the load shifts. RPS uses the flow hash to spread later receive processing even on a single RX queue. The IRQ target and the RPS CPU set are independent. Adaptive RPS tracks load during traffic and requires a repeated target, an expired cooldown and unchanged interface indices and receive counters over the sampling interval before changing the mask. Packets arriving after the last sample can still be reordered.
 
 ### `[flow]`
 
@@ -82,8 +84,8 @@ A move needs both thresholds. A target already handling another managed active i
 | --- | --- | --- |
 | `enabled` | `true` | Enables receive steering in kernel mode. DPDK bypasses the kernel XDP and RPS controllers. |
 | `interfaces` | `["eth0", "eth1"]` | Unique interfaces whose receive processing is managed. Nonempty when enabled. |
-| `mode` | `"generic"` | `"generic"` uses generic XDP, `"native"` requires driver support for XDP redirect, `"rps"` writes Linux receive packet steering masks. |
-| `rps_adaptive`? | `false` | RPS only. The default uses the full pool. When true, sustained load and per-core capacity can change the participating CPUs. |
+| `mode` | `"rps"` | `"generic"` uses generic XDP, `"native"` requires driver support for XDP redirect, `"rps"` writes Linux receive packet steering masks. |
+| `rps_adaptive`? | `true` | RPS only. Adjusts the CPU set by sustained load and per-core capacity. Explicit `false` or an omitted key keeps the full pool. |
 | `rps_cooldown_ms`? | `30000` | Minimum time in milliseconds between successful adaptive RPS changes. Positive, defaults to 30000. |
 | `slack_points` | `20` | XDP candidate window above the least busy CPU, 0–100 percentage points. |
 | `choices` | `256` | XDP candidate table entries, 1–65536. Larger tables give finer weight resolution. |
@@ -91,6 +93,8 @@ A move needs both thresholds. A target already handling another managed active i
 | `slots` | `262144` | Fixed XDP hash buckets, 1–16777216. Flows sharing a bucket use the same CPU. |
 | `idle_ms` | `0` | Minimum idle time before XDP may reassign a bucket. Zero disables reselection. Milliseconds converted to nanoseconds must fit an unsigned 64-bit integer. |
 | `key` | `"five_tuple"` | `"five_tuple"` groups ordinary TCP and UDP flows by addresses, ports and protocol. `"endpoints"` groups by addresses for traffic that may fragment. |
+
+In both XDP modes, new buckets take turns across a weighted CPU list. Each CPU's entries are spaced through the list according to its spare capacity. The ingress interface selects one of 64 cursors. Interfaces sharing a cursor advance the same schedule. Updates affect new or expired buckets only. Concurrent arrivals and collisions can change the distribution. RPS uses the Linux flow hash and does not use this list.
 
 IRQ and flow interface names use 1–15 ASCII letters, digits, dots, underscores or hyphens. The names `.` and `..` are invalid. In RPS mode, changing a mask can reorder packets within a flow. The service records each original mask and only restores a queue that still belongs to the same device and retains the value it applied.
 

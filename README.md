@@ -4,7 +4,7 @@
 
 rrdp is a dual-stack policy router for Linux. It selects an exit for each new flow using addresses, ports, protocols, GeoIP groups and local socket identity. A stateful firewall controls access independently of route selection.
 
-One systemd service, `rrdp.service`, runs either forwarding mode.
+Both forwarding modes use `rrdp.service`. The installation template selects kernel eBPF with adaptive RPS.
 
 | `forwarding` | Packet path |
 | --- | --- |
