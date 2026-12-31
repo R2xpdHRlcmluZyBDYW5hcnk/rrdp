@@ -66,8 +66,10 @@ pub(crate) fn check_budget(base: u64, geo: &Database, limit: u32) -> Result<()> 
 }
 
 pub struct Fast {
+    #[cfg(feature = "dpdk")]
+    pub(crate) revision: std::sync::Arc<std::sync::RwLock<u64>>,
     _links: Vec<OwnedFd>,
-    obj: Object,
+    pub(crate) obj: Object,
     banks: [Bank; 2],
     current: u32,
     config: [u32; 32],
@@ -261,6 +263,8 @@ impl Fast {
             m.local_max_mss.ipv6.into(),
         ];
         let mut this = Self {
+            #[cfg(feature = "dpdk")]
+            revision: Default::default(),
             _links: vec![],
             retry_links: false,
             tc: if guard {
@@ -396,7 +400,13 @@ impl Fast {
         let selected = rules::commit_bank(self.current, config[0], persisted.is_ok());
         persisted?;
         ensure!(selected != self.current, "inactive bank required");
+        #[cfg(feature = "dpdk")]
+        let mut rev = self.revision.write().expect("publication lock");
         Map::open(&self.obj, c"rr_cfg")?.put([0], config)?;
+        #[cfg(feature = "dpdk")]
+        {
+            *rev += 1;
+        }
         self.config = config;
         self.current = selected;
         Ok(())
@@ -497,7 +507,7 @@ impl Fast {
 fn pins(iface: &str) -> Result<[String; 2]> {
     ensure!(crate::route::iface(iface), "invalid WAN name");
     use std::fmt::Write;
-    let mut base = String::from("/sys/fs/bpf/router-route-");
+    let mut base = String::from("/sys/fs/bpf/rrdp-");
     for byte in iface.bytes() {
         write!(base, "{byte:02x}")?;
     }
@@ -518,11 +528,35 @@ pub fn unguard(iface: &str) -> Result<()> {
     Ok(())
 }
 pub fn guard(iface: &str, r: &Routing) -> Result<()> {
+    install_guard(iface, r, false)
+}
+
+// Attach both new links before replacing any pins from a previous process.
+// A crash leaves the ingress path protected by an old or a new reference.
+pub fn protect(r: &Routing) -> Result<Option<u32>> {
+    if !r.enabled
+        || !r
+            .firewall
+            .as_ref()
+            .is_some_and(|f| f.rules.iter().any(|a| a.early))
+    {
+        return Ok(None);
+    }
+    let index = r.index(&r.wan)?;
+    install_guard(&r.wan, r, true)?;
+    ensure!(
+        r.index(&r.wan)? == index,
+        "WAN changed during guard attachment"
+    );
+    Ok(Some(index))
+}
+
+fn install_guard(iface: &str, r: &Routing, replace: bool) -> Result<()> {
     ensure!(r.enabled && r.wan == iface, "guard must match managed WAN");
     let paths = pins(iface)?;
     for path in &paths {
         ensure!(
-            !std::path::Path::new(path).try_exists()?,
+            replace || !std::path::Path::new(path).try_exists()?,
             "guard already pinned"
         );
     }
@@ -551,12 +585,26 @@ pub fn guard(iface: &str, r: &Routing) -> Result<()> {
     let boot = Fast::attach(&early, &s, &Database::default(), true)?;
     ensure!(boot._links.len() == 2, "expected guard links");
     for (pos, (fd, path)) in boot._links.iter().zip(paths.iter()).enumerate() {
-        let c = std::ffi::CString::new(path.as_str())?;
+        let target = if replace {
+            format!("{path}-next")
+        } else {
+            path.clone()
+        };
+        if replace && std::path::Path::new(&target).try_exists()? {
+            fs::remove_file(&target)?;
+        }
+        let c = std::ffi::CString::new(target.as_str())?;
         if let Err(e) = rc(unsafe { b::bpf_obj_pin(fd.as_raw_fd(), c.as_ptr()) }) {
-            if pos == 1 {
+            if pos == 1 && !replace {
                 fs::remove_file(&paths[0])?;
             }
             return Err(e.context("pin guard on bpffs"));
+        }
+        if replace {
+            if let Err(e) = fs::rename(&target, path) {
+                let _ = fs::remove_file(&target);
+                return Err(e).context("publish WAN guard");
+            }
         }
     }
     info!("WAN guard attached on {iface}");

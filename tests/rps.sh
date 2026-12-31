@@ -31,7 +31,7 @@ function stop {
     wait "$pid" || :
     unset pid
     "$bin" restore
-    test ! -e /run/router-route/state.json
+    test ! -e /run/rrdp/state.json
 }
 trap 'if [[ -n ${pid:-} ]]; then kill "$pid" 2>/dev/null || :; fi; tail -12 /run/log || :' EXIT
 echo 1 >"$q1"

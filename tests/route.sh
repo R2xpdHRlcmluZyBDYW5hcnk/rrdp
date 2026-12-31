@@ -84,7 +84,8 @@ if ip netns exec ns2 ping -c1 -W1 10.2.0.1 >/dev/null;then exit 1;fi
 ip netns exec ns1 ping -c1 -W1 10.1.0.1
 ping -c1 -W1 10.2.0.2
 echo 'early firewall PASS'
-"$bin" run /run/test.toml >/run/log 2>&1 &
+sed -i 's/^forwarding = "dpdk"/forwarding = "kernel"/' /run/test.toml
+"$bin" serve /run/test.toml >/run/log 2>&1 &
 pid=$!
 trap 'tail -n10 /run/relay?.log 2>/dev/null || :;kill "${r4:-0a}" "${r6:-0a}" 2>/dev/null || :;kill "$pid" 2>/dev/null || :; kill "${tun:-0a}" 2>/dev/null || :; grep -vE "^(STATS|busy|CPUs)" /run/log |tail -3;tail -6 /run/secondlog 2>/dev/null || :; for n in ns1 ns2;do ip netns pids "$n"|xargs -r kill;done' EXIT
 for i in {1..200}; do
@@ -93,6 +94,7 @@ for i in {1..200}; do
     sleep .05
 done
 grep READY /run/log
+grep -q 'WAN guard attached' /run/log
 test "$(sysctl -n net.ipv4.ip_forward)" = 0
 test "$(sysctl -n net.ipv6.conf.all.forwarding)" = 0
 source tests/pmtu.sh
@@ -143,7 +145,7 @@ nft list chain inet host forward | grep "counter packets 0 .*drop"
 kill "$tun"
 sleep .5
 grep '^TCX ' /run/log | tail -1 | awk -F '[= ]' '$3>300 && $5>200 && $7>=6 && $15==0{ok=1} END{exit !ok}'
-kill "$pid"
+kill -KILL "$pid"
 wait "$pid" || :
 if [[ -n "${RELAY4:-}" ]];then
     for worker in "$r4" "$r6";do

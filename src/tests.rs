@@ -2,6 +2,23 @@ use super::policy::*;
 use std::time::Duration;
 
 #[test]
+fn service_backend_is_explicit() {
+    let cfg = TEMPLATE.replace("forwarding = \"dpdk\"", "");
+    assert_eq!(
+        Config::parse(TEMPLATE).unwrap().forwarding,
+        Forwarding::Dpdk
+    );
+    assert_eq!(Config::parse(&cfg).unwrap().forwarding, Forwarding::Kernel);
+    assert_eq!(
+        Config::parse(&format!("forwarding=\"kernel\"\n{cfg}"))
+            .unwrap()
+            .forwarding,
+        Forwarding::Kernel
+    );
+    assert!(Config::parse(&format!("forwarding=\"other\"\n{cfg}")).is_err());
+}
+
+#[test]
 fn rps_word_order_and_cpu_sets() {
     use crate::device::rps_mask;
     for mask in 1..=255u32 {

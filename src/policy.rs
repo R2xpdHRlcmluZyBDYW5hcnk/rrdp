@@ -7,15 +7,24 @@ use std::{
 };
 pub type Set = BTreeSet<u32>;
 pub type Busy = BTreeMap<u32, u32>; // basis points
-pub const TEMPLATE: &str = include_str!("../router-route.toml");
+pub const TEMPLATE: &str = include_str!("../rrdp.toml");
 
 #[derive(Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(default)]
+    pub forwarding: Forwarding,
     pub routing: crate::route::Routing,
     pub monitor: Monitor,
     pub irq: Irq,
     pub flow: Flow,
+}
+#[derive(Deserialize, Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Forwarding {
+    Dpdk,
+    #[default]
+    Kernel,
 }
 #[derive(Deserialize, Debug)]
 #[serde(deny_unknown_fields)]

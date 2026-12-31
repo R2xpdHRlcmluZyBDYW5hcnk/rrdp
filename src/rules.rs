@@ -11,6 +11,23 @@ macro_rules! verus {
     };
 }
 
+#[cfg(any(feature = "dpdk", verus_keep_ghost))]
+verus! {
+    pub fn peer(side:usize) -> (out:usize)
+        ensures out <= 1 && (side > 1 || (out != side && out as int + side as int == 1)),
+    {
+        if side == 0 {1} else {0}
+    }
+
+    pub fn idle_rounds(previous:u32,work:bool) -> (out:u32)
+        ensures out <= 32 && (out == 0) == work
+            && (out == 32) == (!work && previous >= 31)
+            && (work || previous >= 32 || out as int == previous as int + 1),
+    {
+        if work {0} else if previous >= 31 {32} else {previous + 1}
+    }
+}
+
 verus! {
     #[verifier::nonlinear]
     pub fn rps_spare(capacity:u32,busy:u32) -> (score:u64)

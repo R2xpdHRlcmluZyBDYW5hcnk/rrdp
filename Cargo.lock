@@ -158,8 +158,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "router-route"
-version = "0.2.6"
+name = "rrdp"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "libbpf-sys",

@@ -10,7 +10,7 @@ fi
 [[ $(readlink /proc/self/ns/mnt) != "$(readlink /proc/1/ns/mnt)" ]]
 mount -t sysfs sysfs /sys
 mount -t tmpfs tmpfs /run
-mkdir -m700 /run/router-route
+mkdir -m700 /run/rrdp
 ip link add rf-a type veth peer name rf-b
 ip link set rf-a up
 ip link set rf-b up
@@ -20,7 +20,7 @@ sed -e 's/^log_level = .*/log_level = "info"/' -e '/^\[irq\]/,/^\[flow\]/s/^enab
     -e 's/^interfaces = .*/interfaces = ["rf-a"]/' \
     -e 's/^interval_ms = .*/interval_ms = 100/' \
     -e '/^\[routing\]/,$s/^enabled = true/enabled = false/' \
-    -e 's/^report_samples = .*/report_samples = 1/' router-route.toml >/run/test.toml
+    -e 's/^report_samples = .*/report_samples = 1/' rrdp.toml >/run/test.toml
 rps=/sys/class/net/rf-a/queues/rx-0/rps_cpus
 echo 1 >"$rps"
 saved=$(cat "$rps")

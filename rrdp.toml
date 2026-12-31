@@ -1,3 +1,5 @@
+# The service reads this top-level setting at startup. DPDK needs ports.toml.
+forwarding = "dpdk"
 # Runtime configuration. CPU lists are constrained by the effective affinity.
 # auto 使用服务进程的全部有效在线 CPU。可用 "4-6" 或 "4,6,7" 再缩小范围。
 [monitor]
@@ -52,7 +54,7 @@ masquerade6_from = []
 reverse_path = "off"
 forward_ipv4 = false
 forward_ipv6 = false
-geoip_file = "/var/lib/router-route/geoip.dat"
+geoip_file = "/var/lib/rrdp/geoip.dat"
 update = true
 interval_seconds = 86400
 retry_seconds = 1800
@@ -117,7 +119,7 @@ nat_attempts = 16
 # Maximum time for the delegated IPv6 probe send acknowledgement.
 probe_timeout_ms = 250
 enabled = false
-socket = "router-route.control"
+socket = "rrdp.control"
 socket_context = ""
 ipv4_service = "ipv4-relay.service"
 ipv6_service = "ipv6-relay.service"

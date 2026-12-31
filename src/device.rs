@@ -3,14 +3,26 @@ use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, os::fd::AsRawFd, path::Path, thread::sleep, time::Duration};
 
-const STATE: &str = "/run/router-route/state.json";
-pub fn lock() -> Result<fs::File> {
-    let f = fs::File::create("/run/router-route/lock")?;
+const STATE: &str = "/run/rrdp/state.json";
+pub fn lock() -> Result<(fs::File, Option<fs::File>)> {
+    // Retain both locks if the previous installation still has state.
+    let old = match fs::File::open("/run/router-route/lock") {
+        Ok(old) => {
+            ensure!(
+                unsafe { libc::flock(old.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
+                "legacy routing service is running"
+            );
+            Some(old)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    let f = fs::File::create("/run/rrdp/lock")?;
     ensure!(
         unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
         "already running"
     );
-    Ok(f)
+    Ok((f, old))
 }
 fn read(path: &str) -> Result<String> {
     Ok(fs::read_to_string(path)
@@ -80,10 +92,17 @@ pub struct Devices {
 }
 impl Devices {
     pub fn scan(cfg: &Config) -> Result<Self> {
+        Self::discover(cfg, cfg.flow.enabled)
+    }
+    #[cfg(feature = "dpdk")]
+    pub fn kernel_irqs(cfg: &Config) -> Result<Self> {
+        Self::discover(cfg, false)
+    }
+    fn discover(cfg: &Config, steer_rx: bool) -> Result<Self> {
         let mut ports = BTreeMap::new();
         let mut qs = BTreeMap::new();
         let mut irqs = BTreeMap::new();
-        if cfg.flow.enabled {
+        if steer_rx {
             for d in &cfg.flow.interfaces {
                 if !Path::new(&format!("/sys/class/net/{d}")).try_exists()? {
                     continue;

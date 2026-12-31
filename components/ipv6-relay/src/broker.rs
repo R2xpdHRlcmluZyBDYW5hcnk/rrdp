@@ -9,14 +9,38 @@ pub fn enabled() -> bool {
     std::env::var_os("RELAY_IO_SOCKET").is_some()
 }
 
+// Only a missing setting selects the legacy root broker. Malformed values
+// must not grant access or fall back to a different identity.
+fn broker_uid(value: Result<String, std::env::VarError>) -> io::Result<u32> {
+    match value {
+        Err(std::env::VarError::NotPresent) => Ok(0),
+        Ok(s) if !s.is_empty() && s.bytes().all(|v| v.is_ascii_digit()) => s
+            .parse::<u32>()
+            .ok()
+            .filter(|v| *v != u32::MAX)
+            .ok_or_else(|| io::Error::other("invalid RELAY_IO_UID")),
+        _ => Err(io::Error::other("invalid RELAY_IO_UID")),
+    }
+}
+
+#[test]
+fn exact_broker_identity() {
+    assert_eq!(broker_uid(Err(std::env::VarError::NotPresent)).unwrap(), 0);
+    assert_eq!(broker_uid(Ok("721".into())).unwrap(), 721);
+    for s in ["", "-1", "4294967295", "4294967296", "0 ", "root"] {
+        assert!(broker_uid(Ok(s.into())).is_err());
+    }
+}
+
 pub fn connect(device: &str, role: u8) -> io::Result<Socket> {
     let name = std::env::var("RELAY_IO_SOCKET").map_err(io::Error::other)?;
     let peer = Socket::new(Domain::UNIX, Type::SEQPACKET, None)?;
     peer.connect(&SockAddr::unix(format!("\0{name}"))?)?;
-    if getsockopt(&peer, sockopt::PeerCredentials)?.uid() != 0 {
+    let expected = broker_uid(std::env::var("RELAY_IO_UID"))?;
+    if getsockopt(&peer, sockopt::PeerCredentials)?.uid() != expected {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "control peer is not root",
+            "unexpected relay control peer UID",
         ));
     }
     peer.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -30,7 +54,7 @@ pub fn connect(device: &str, role: u8) -> io::Result<Socket> {
         let millis = u32::from_be_bytes(ack[1..].try_into().unwrap());
         if len != 5 || ack[0] != 2 || millis == 0 {
             return Err(io::Error::other(
-                "probe completion requires router-route >= 0.2.3",
+                "probe completion requires rrdp >= 0.2.3",
             ));
         }
         let timeout = Some(Duration::from_millis(millis.into()));

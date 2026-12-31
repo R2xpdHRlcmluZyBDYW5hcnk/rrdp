@@ -23,6 +23,10 @@ pub struct Routing {
     pub wan: String,
     pub local_output: bool,
     pub auto_interfaces: bool,
+    // Packet PMD capture interfaces are not L3 forwarding ports.
+    #[cfg(feature = "dpdk")]
+    #[serde(skip)]
+    pub capture: Vec<String>,
     pub import_policy: bool,
     pub masquerade4_from: Vec<String>,
     pub masquerade6_from: Vec<String>,
@@ -558,6 +562,10 @@ fn snapshot(r: &Routing, previous: Option<&Snapshot>) -> Result<Snapshot> {
         let mut pending = vec![];
         for dev in &devices {
             let name = dev["ifname"].as_str().context("device name")?;
+            #[cfg(feature = "dpdk")]
+            if r.capture.iter().any(|n| n == name) {
+                continue;
+            }
             if ids.contains_key(name)
                 || !iface(name)
                 || !dev["master"].is_null()
@@ -685,7 +693,7 @@ pub struct Runtime {
     // An oversized pending snapshot must still count against the GeoIP
     // budget. A smaller GeoIP update can then unblock it.
     pending_base: Option<u64>,
-    fast: fast::Fast,
+    pub(crate) fast: fast::Fast,
     snapshot: Snapshot,
     geo: updates::State,
 }

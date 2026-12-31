@@ -11,7 +11,7 @@ mount -t sysfs sysfs /sys
 mount -t bpf bpf /sys/fs/bpf
 mount --move /tmp/rr-scope-$$ /sys/fs/cgroup; rmdir /tmp/rr-scope-$$
 mount -t tmpfs tmpfs /run
-mkdir -m700 /run/router-route
+mkdir -m700 /run/rrdp
 ip link set lo up
 for i in 1 2; do
     ip netns add ns$i
@@ -38,4 +38,4 @@ sed -e 's/^log_level = .*/log_level = "info"/' -e '/^\[irq\]/,/^\[flow\]/s/^enab
     -e 's/eth0/eth2/g;s/^interval_ms = .*/interval_ms = 200/;s/^report_samples = .*/report_samples = 1/' \
     -e 's/^update = true/update = false/;s/masquerade\(.\) = false/masquerade\1 = true/' \
     -e '/^rules = \[$/,/^\]/d' \
-    router-route.toml >/run/test.toml
+    rrdp.toml >/run/test.toml

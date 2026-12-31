@@ -9,7 +9,7 @@ macro_rules! verus {
     };
 }
 
-#[cfg(any(feature = "fast", verus_keep_ghost))]
+#[cfg(any(not(target_arch = "bpf"), feature = "fast", verus_keep_ghost))]
 verus! {
     pub fn check_source(local:bool,mode:u32) -> (check:bool)
         ensures check == (!local && mode != 0),

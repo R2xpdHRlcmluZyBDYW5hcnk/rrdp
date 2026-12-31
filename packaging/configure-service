@@ -1,0 +1,27 @@
+#!/bin/sh
+set -eu
+umask 027
+systemd-sysusers /usr/lib/sysusers.d/rrdp.conf
+uid=$(id -u rrdp)
+test "$uid" -gt 0
+test "$(id -gn rrdp)" = rrdp
+install -d -m0750 -o root -g rrdp /etc/rrdp
+install -d -m0750 -o rrdp -g rrdp /var/lib/rrdp
+for f in /etc/rrdp/config.toml /etc/rrdp/ports.toml; do
+    if [ -f "$f" ] && [ ! -L "$f" ]; then
+        chown root:rrdp "$f"
+        chmod 0640 "$f"
+    fi
+done
+tmp=$(mktemp /etc/rrdp/.relay.XXXXXX)
+printf 'RELAY_IO_UID=%s\n' "$uid" > "$tmp"
+mv -f "$tmp" /etc/rrdp/relay.env
+if [ -e /sys/fs/selinux/enforce ]; then
+    semodule -i /usr/share/selinux/packages/rrdp.cil
+    restorecon -R /usr/sbin/rrdp /etc/rrdp /var/lib/rrdp
+    for worker in ipv4-relay ipv6-relay; do
+        if [ -f "/usr/sbin/$worker" ]; then
+            chcon --reference="/usr/sbin/$worker" "/usr/libexec/rrdp/$worker"
+        fi
+    done
+fi

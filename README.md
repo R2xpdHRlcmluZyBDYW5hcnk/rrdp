@@ -1,8 +1,12 @@
-# router-route
+# rrdp
 
-Linux 6.12 及以上的双栈策略路由器，支持 ARM64 和 x86-64-v3 及以上。Rust 管理路由快照、规则、GeoIP、控制报文和 CPU 负载。数据平面使用 no_std Rust 和 Aya 的内核绑定编译，用户态通过 libbpf 加载嵌入的 eBPF 对象。项目采用 MIT 许可。
+Linux 6.12 及以上的双栈策略路由器，支持 ARM64 和 x86-64-v3 及以上。Rust 管理路由快照、规则、GeoIP、控制报文和 CPU 负载。项目采用 MIT 许可。
 
-## 转发与访问控制
+主分支提供 [DPDK 26.11 转发和验证方法](DPDK.md)。`rrdp dpdk` 使用 Rust 轮询线程，`rrdp run` 保留内核 TCX 转发作为恢复路径。两者复用分流配置和防火墙策略，不能同时接管同一端口。发行构建包含两种模式，安装不会自动启动服务。原版保存在 `ebpf` 分支。
+
+只有一个转发服务 `rrdp.service`，入口为 `rrdp serve /etc/rrdp/config.toml`。在配置文件第一个分节之前设置 `forwarding = "dpdk"` 或 `forwarding = "kernel"`。前者按同目录下的 `ports.toml` 使用 DPDK，后者通过 Linux 接口执行 TCX 转发。旧配置省略该字段时使用 kernel。非法值会阻止启动。切换模式前先按目标模式准备网络接口，重启服务后生效。`[flow].mode` 只控制内核模式的接收调度。
+
+## 内核转发与访问控制
 
 受管接口的单播过境包自首包起由 TCX 入口处理，完成分类、会话校验、可选地址转换和重定向。没有普通 Linux 三层转发后端，不依赖 Netfilter、内核连接跟踪或 forwarding 开关。默认不写转发 sysctl，两个 forward_ipv* 选项只用于需要开启内核转发的其他服务。程序不修改 sysctl.d。物理网卡、TUN、邻居解析、主机本地收发与控制协议继续使用 Linux 接口。本机 INPUT 防火墙仍然有效。
 
@@ -12,13 +16,15 @@ Linux 6.12 及以上的双栈策略路由器，支持 ARM64 和 x86-64-v3 及以
 
 ## 开机保护
 
-启用单向示例前，检查管理入口、WAN 续租和 IPv6 邻居发现。使用对应的 WAN 名执行 `systemctl enable --now router-route-guard@eth0.service`。服务在设备出现后、network-pre.target 之前尝试挂载。它只读取防火墙中标记 early 的 WAN 主机入站规则和显式默认动作，并维护本机发起的连接回包表。它不需要 TUN、GeoIP 数据文件或外网。没有 early 规则时不安装保护。主程序接管后完整策略优先生效。主程序退出后，固定在 bpffs 的保护仍然有效。修改早期规则后需重启对应实例，移除时使用 `systemctl disable --now router-route-guard@eth0.service`。
+主进程在内核模式下使用已有 WAN，在 DPDK 模式下先创建 WAN TAP。若存在 early 规则，进程会先挂载 WAN 主机入站保护和出站回包记录，再通知 systemd 可以配置网络。挂载失败会中止启动。保护不依赖 GeoIP 下载或代理隧道，完整策略加载后优先生效。没有 early 规则时跳过安装。生产入口使用 `serve`，直接运行 `run` 和 `dpdk` 是独立调试入口。
+
+只要同一个 WAN 设备仍在，主进程意外退出后，固定在 bpffs 的内核保护仍然生效。重启时先挂载新链路再替换旧引用。DPDK 进程退出后临时 TAP 通常随之消失，物理口的隔离要保留到网络恢复完成。若要撤销早期保护，应先准备替代防护，停止服务后用 `rrdp unguard eth0` 清理引用，按实际 WAN 名替换 eth0。删除 early 规则本身不会移除已有的引用。
 
 这项保护依赖 bpffs、设备名和启动顺序。网络在 initramfs 中已启用、服务加载失败或热插拔期间可能存在空窗。它不覆盖未受管接口和主机的所有 INPUT 功能。替换已有防火墙前应核对这些边界、容器端口发布和远程管理通路。
 
 ## 分流配置
 
-安装包提供 [/etc/router-route/config.toml](router-route.toml) 模板。默认 WAN 为 eth0，LAN 为 eth1，地址伪装关闭。以下示例替换已有的 routing.rules 和 default_output，并在文件末尾增加出口。direct 使用实际路由，block 显式丢弃。onlink 匹配无需网关的非默认直连路由。按需将具体端点规则置于宽泛网段规则前。
+安装包提供 [/etc/rrdp/config.toml](rrdp.toml) 模板。默认 WAN 为 eth0，LAN 为 eth1，地址伪装关闭。以下示例替换已有的 routing.rules 和 default_output，并在文件末尾增加出口。direct 使用实际路由，block 显式丢弃。onlink 匹配无需网关的非默认直连路由。按需将具体端点规则置于宽泛网段规则前。
 
 ```toml
 default_output = "tunnel"
@@ -74,7 +80,7 @@ auto_interfaces 自动发现本网络命名空间中已启用的以太网接口�
 
 ## 路径 MTU 和 TCP MSS
 
-路径 MTU 是沿途可以通过的最大 IP 报文长度。MSS 是 TCP 端点声明能接收的最大数据段长度。两者均以字节计。[配置模板](router-route.toml) 中的 `[routing.pmtu]` 控制 MSS 调整和路径 MTU 学习。旧配置省略整节时读取随包模板。调整时复制完整小节，修改字段后运行 `router-route check` 并重启服务。
+路径 MTU 是沿途可以通过的最大 IP 报文长度。MSS 是 TCP 端点声明能接收的最大数据段长度。两者均以字节计。[配置模板](rrdp.toml) 中的 `[routing.pmtu]` 控制 MSS 调整和路径 MTU 学习。旧配置省略整节时读取随包模板。调整时复制完整小节，修改字段后运行 `rrdp check` 并重启服务。
 
 ### 接口模式
 
@@ -101,9 +107,9 @@ local_max_mss = { ipv4 = 0, ipv6 = 0 }
 
 IPv6 邻居探测使用独立的确认通道。中继在添加临时 `/128` 路由后请求路由进程发包，收到内核发送结果后清理路由。确认只表示本机发送结果，不等待远端回应。`routing.relay_io.probe_timeout_ms` 指定等待确认的毫秒数，默认为 250。超时、通道断开或响应格式错误时同样清理临时路由，下一次探测使用新通道，避免误用迟到的确认。
 
-委托模式下先升级 router-route 至 0.2.3 或以上，再使用 ipv6-relay 0.3.7。旧版 IPv6 中继使用不带确认的通道，两端升级后才能修复临时路由过早撤销的问题。
+非 root 委托模式使用安装包内的 `/usr/libexec/rrdp/ipv4-relay` 和 `/usr/libexec/rrdp/ipv6-relay`。保留 `ipv4-relay.service` 和 `ipv6-relay.service` 两个独立服务、原有的用户和参数，在各自的覆盖配置中选择对应程序和 JSON 配置。安装脚本在 `/etc/rrdp/relay.env` 写入专用账户 UID。中继通过 SO_PEERCRED 核对内核提供的对端 UID，非法值直接拒绝，未设置时仅兼容原版 root 代理。新版 IPv6 中继要求独立的探测确认通道。
 
-## 接收队列与 CPU
+## 内核模式的接收队列与 CPU
 
 要使用 Linux 接收包分流（RPS），在现有配置中将 `flow.enabled` 设为 `true`、`flow.mode` 设为 `"rps"`，并将 `flow.interfaces` 设为需要管理的接口。它与 `generic`、`native` 两种 XDP 模式互斥。`flow.enabled = false` 保持队列原状。TCX 和 IRQ 调度各自独立。
 
@@ -116,7 +122,7 @@ IPv6 邻居探测使用独立的确认通道。中继在添加临时 `/128` 路�
 
 Linux RPS 在当前掩码内按流哈希选核。单个接收队列只能通过参与核数近似调节各类核心的流量占比，不能保证各核负载相等，也不能拆分一条热点流。改变掩码可能使已有连接换核并短暂乱序。需要固定映射时保留 `rps_adaptive = false`。信息级日志可查看启动算力与掩码切换。
 
-先停止其他管理同一队列的脚本或服务，确认队列未启用 RFS（`rps_flow_cnt` 为零）。执行 `router-route check /etc/router-route/config.toml` 后重启 `router-route.service`。可用 `cat /sys/class/net/eth0/queues/rx-*/rps_cpus` 核对目标网卡，替换为实际接口名。未出现的接口在后续监控周期重试。
+先停止其他管理同一队列的脚本或服务，确认队列未启用 RFS（`rps_flow_cnt` 为零）。执行 `rrdp check /etc/rrdp/config.toml` 后重启 `rrdp.service`。可用 `cat /sys/class/net/eth0/queues/rx-*/rps_cpus` 核对目标网卡，替换为实际接口名。未出现的接口在后续监控周期重试。
 
 写入前记录原掩码和接口索引。新一批队列设置失败时回滚本批并重试。服务停止时只恢复仍属于原接口且掩码与本次设置相符的队列，保留运行期间的外部修改。崩溃后由服务的 `ExecStopPost` 或下次启动恢复。回退到旧包前应先用当前版本停止服务，并恢复旧版支持的配置。
 
@@ -131,21 +137,23 @@ Linux RPS 在当前掩码内按流哈希选核。单个接收队列只能通过�
 软件包不会自动启用转发。安装匹配架构的 DEB 或 RPM 后编辑配置。0.1 版本升级前先用旧版本停止服务并确认旧路由规则已恢复，备份旧包和配置，用新模板迁移规则。旧版 fast_path、路由表、优先级、排除列表和独立 DSCP 字段已经移除。先保存可独立恢复的管理通道。
 
 ```sh
-cfg=/etc/router-route/config.toml
-router-route defaults
-router-route check "$cfg"
-install -d -m750 /var/lib/router-route
-router-route fetch "$cfg"
-router-route plan "$cfg"
-router-route preview "$cfg"
-router-route probe "$cfg"
-systemctl enable --now router-route
-journalctl -u router-route -b
+cfg=/etc/rrdp/config.toml
+rrdp defaults
+rrdp check "$cfg"
+install -d -m750 /var/lib/rrdp
+rrdp fetch "$cfg"
+rrdp plan "$cfg"
+rrdp preview "$cfg"
+rrdp probe "$cfg"
+systemctl start rrdp.service
+journalctl -u rrdp.service -b
 ```
 
 fetch 只在使用 GeoIP 时执行。plan 读取接口、路由和数据库，probe 检查 CPU 和接收队列，按配置准备 XDP 或显示目标 RPS 掩码，不改动队列。实际挂载、写入和完整内核验证由 run 执行。TCX 计数依次显示转发、地址转换、策略拒绝、无效、未匹配、MTU 与超时反馈、修改失败和关联差错。
 
 ## 本地构建和验证
+
+以下基础测试可以单独运行。执行 `build-release.sh` 前按 [DPDK 构建说明](DPDK.md) 配好各目标架构的 pkg-config 路径。
 
 使用 Debian 13 或同版本 WSL，安装 GCC、Linux UAPI 头、libbpf 开发包、libelf、zlib、pkg-config、rpm、dpkg-dev、iproute2、ping、Python 3、python3-z3。主程序使用 Rust 1.85 以上，跨架构编译需目标 Rust 标准库、目标 GCC 和 libbpf。可选组件使用 Rust 1.100.1 和两个 musl 目标。测试需要 root、网络和挂载命名空间、veth、TUN、cgroup v2 以及 nftables 计数器。
 
@@ -167,7 +175,7 @@ rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
 bash build-relays.sh
 (cd dist && sha256sum -c SHA256SUMS && sha256sum -c RELAY-SHA256SUMS)
 for p in components/*; do (cd "$p" && cargo test --locked && bash tools/verify.sh); done
-bin=target/x86_64-unknown-linux-gnu/release/router-route
+bin=target/x86_64-unknown-linux-gnu/release/rrdp
 sudo env ROUTER_BPF_DIR="$ROUTER_BPF_DIR" bash tests/netns.sh "$bin"
 sudo bash tests/geoip.sh "$bin"
 sudo bash tests/links.sh "$bin"
@@ -175,7 +183,7 @@ sudo bash tests/events.sh "$bin"
 sudo bash tests/rps.sh "$bin"
 sudo bash tests/adaptive.sh "$bin"
 sudo env RELAY6="$PWD/target/protocols/x86_64-unknown-linux-musl/release/ipv6-relay" bash tests/probes.sh "$bin"
-sudo env TEST_DB=/var/lib/router-route/geoip.dat \
+sudo env TEST_DB=/var/lib/rrdp/geoip.dat \
     RELAY4="$PWD/target/protocols/x86_64-unknown-linux-musl/release/ipv4-relay" \
     RELAY6="$PWD/target/protocols/x86_64-unknown-linux-musl/release/ipv6-relay" \
     bash tests/route.sh "$bin"
@@ -185,13 +193,13 @@ GeoIP 热更新测试使用 OpenSSL 在隔离命名空间内生成临时证书�
 
 ### 开发机本地回环对照
 
-使用同一工具链编译两个版本，保存旧版可执行文件为 `/tmp/router-route-old`。另需 iperf3、taskset、CPU 4 至 7、10 和 12，以及可在隔离 veth 上配置 RPS 的内核。以下命令从仓库根目录运行。
+使用同一工具链编译两个版本，保存旧版可执行文件为 `/tmp/rrdp-old`。另需 iperf3、taskset、CPU 4 至 7、10 和 12，以及可在隔离 veth 上配置 RPS 的内核。以下命令从仓库根目录运行。
 
 ```sh
-sudo env ROUNDS=8 bash tests/perf.sh /tmp/router-route-old "$bin" >runs.csv
-sudo env ROUNDS=10 MODES=generic TCP_SECONDS=10 bash tests/perf.sh /tmp/router-route-old "$bin" >long.csv
-sudo env STREAMS=1000 ROUNDS=6 TCP_SECONDS=5 bash tests/perf.sh /tmp/router-route-old "$bin" >streams.csv
-sudo bash tests/scans.sh /tmp/router-route-old
+sudo env ROUNDS=8 bash tests/perf.sh /tmp/rrdp-old "$bin" >runs.csv
+sudo env ROUNDS=10 MODES=generic TCP_SECONDS=10 bash tests/perf.sh /tmp/rrdp-old "$bin" >long.csv
+sudo env STREAMS=1000 ROUNDS=6 TCP_SECONDS=5 bash tests/perf.sh /tmp/rrdp-old "$bin" >streams.csv
+sudo bash tests/scans.sh /tmp/rrdp-old
 sudo bash tests/scans.sh "$bin"
 ```
 

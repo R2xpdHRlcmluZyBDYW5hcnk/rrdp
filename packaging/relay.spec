@@ -1,7 +1,7 @@
 Name: %{component}
 Version: %{component_version}
 Release: 1
-Summary: Optional network control protocol service for router-route
+Summary: Optional network control protocol service for rrdp
 License: MIT
 Requires: systemd
 AutoReqProv: no

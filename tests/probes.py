@@ -13,7 +13,7 @@ assert os.readlink("/proc/self/ns/net") != os.readlink("/proc/1/ns/net")
 assert os.readlink("/proc/self/ns/mnt") != os.readlink("/proc/1/ns/mnt")
 ROUTER = [sys.argv[1], "run", "/run/test.toml"]
 RELAY = [os.environ["RELAY6"], "-f", "-c", "/run/relay.json"]
-NAME = "router-route.control"
+NAME = "rrdp.control"
 os.environ["RELAY_IO_SOCKET"] = NAME
 
 

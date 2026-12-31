@@ -11,6 +11,8 @@ macro_rules! info {
 
 mod adaptive;
 mod device;
+#[cfg(feature = "dpdk")]
+mod dpdk;
 mod endpoint;
 mod fast;
 mod geo;
@@ -41,8 +43,31 @@ fn summary(picks: &[u32]) -> BTreeMap<u32, usize> {
     count
 }
 
+fn notify_guard() -> Result<()> {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixDatagram};
+    if let Some(name) = env::var_os("NOTIFY_SOCKET") {
+        let addr = if let Some(name) = name.as_encoded_bytes().strip_prefix(b"@") {
+            SocketAddr::from_abstract_name(name)?
+        } else {
+            SocketAddr::from_pathname(name)?
+        };
+        UnixDatagram::unbound()?.send_to_addr(b"READY=1", &addr)?;
+    }
+    Ok(())
+}
+
 fn monitor(cfg: &Config, mode: &str) -> Result<()> {
     kernel()?;
+    let service = mode == "serve";
+    let mut guard = if service {
+        let guard = fast::protect(&cfg.routing)?;
+        notify_guard()?;
+        guard
+    } else {
+        None
+    };
+    let mode = if service { "run" } else { mode };
     let pool = cfg.cpus()?;
     let xdp_enabled = cfg.flow.enabled && cfg.flow.mode != Mode::Rps;
     let rps = (cfg.flow.enabled && cfg.flow.mode == Mode::Rps).then(|| device::rps_mask(&pool));
@@ -124,6 +149,11 @@ fn monitor(cfg: &Config, mode: &str) -> Result<()> {
         cfg.flow.enabled.then_some(&cfg.flow.mode)
     );
     loop {
+        if let Some(index) = guard {
+            if cfg.routing.index(&cfg.routing.wan)? != index {
+                guard = fast::protect(&cfg.routing)?;
+            }
+        }
         if let Some(state) = routing.as_mut() {
             state.poll(&cfg.routing, n % cfg.monitor.report_samples == 0)?;
         }
@@ -217,6 +247,39 @@ fn cleanup() -> Result<()> {
 fn main() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.as_slice() {
+        [cmd, path] if cmd == "serve" => {
+            kernel()?;
+            let cfg = Config::parse(&fs::read_to_string(path)?)?;
+            INFO.store(cfg.monitor.log_level == LogLevel::Info, Ordering::Relaxed);
+            let _lock = device::lock()?;
+            cleanup()?;
+            let result = match cfg.forwarding {
+                Forwarding::Kernel => monitor(&cfg, "serve"),
+                #[cfg(feature = "dpdk")]
+                Forwarding::Dpdk => {
+                    let ports = std::path::Path::new(path).with_file_name("ports.toml");
+                    let mut cfg = cfg;
+                    dpdk::run(
+                        &mut cfg,
+                        &fs::read_to_string(ports).context("DPDK requires ports.toml")?,
+                        true,
+                    )
+                }
+                #[cfg(not(feature = "dpdk"))]
+                Forwarding::Dpdk => anyhow::bail!("rebuild with --features dpdk"),
+            };
+            result.and(cleanup())
+        }
+        #[cfg(feature = "dpdk")]
+        [cmd, path, ports] if cmd == "dpdk" => {
+            kernel()?;
+            let mut cfg = Config::parse(&fs::read_to_string(path)?)?;
+            INFO.store(cfg.monitor.log_level == LogLevel::Info, Ordering::Relaxed);
+            let _lock = device::lock()?;
+            cleanup()?;
+            let result = dpdk::run(&mut cfg, &fs::read_to_string(ports)?, false);
+            result.and(cleanup())
+        }
         [cmd, iface, path] if cmd == "guard" => {
             kernel()?;
             let cfg = Config::parse(&fs::read_to_string(path)?)?;
@@ -265,7 +328,12 @@ fn main() -> Result<()> {
             result.and(recovery)
         }
         _ => {
-            anyhow::bail!("router-route defaults | restore | plan|fetch|check|preview|probe|run <config.toml>")
+            let methods = if cfg!(feature = "dpdk") {
+                " | dpdk <config.toml> <ports.toml>"
+            } else {
+                ""
+            };
+            anyhow::bail!("rrdp defaults | restore | plan|fetch|check|preview|probe|run|serve <config.toml>{methods}")
         }
     }
 }

@@ -73,7 +73,7 @@ unset pid
 # Simulate interruption between the first and second writes.
 python3 - <<'PY'
 import json, pathlib
-path = pathlib.Path('/run/router-route/state.json')
+path = pathlib.Path('/run/rrdp/state.json')
 state = json.loads(path.read_text())
 assert int(state['rps_target'], 16) == 240 and not state.get('rps_next')
 state['rps_next'] = '000000e0'
