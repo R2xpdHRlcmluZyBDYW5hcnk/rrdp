@@ -38,6 +38,17 @@ fn effective_mask() {
 #[test]
 fn strict_config() {
     assert!(Config::parse(TEMPLATE).is_ok());
+    let legacy = TEMPLATE
+        .lines()
+        .filter(|line| !line.starts_with("rps_"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let flow = Config::parse(&legacy).unwrap().flow;
+    assert!(!flow.rps_adaptive);
+    assert_eq!(flow.rps_cooldown_ms, 30000);
+    assert!(
+        Config::parse(&TEMPLATE.replace("rps_cooldown_ms = 30000", "rps_cooldown_ms = 0")).is_err()
+    );
     for key in [
         "interval_ms",
         "cpus",

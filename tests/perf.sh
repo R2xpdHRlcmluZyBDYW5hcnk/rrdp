@@ -18,6 +18,13 @@ sed -i -e '/^\[routing\]$/a rules = []' -e 's/^cpus = .*/cpus = "4-7"/' \
 sed 's/eth0/eth2/g' examples/one-way.toml >>/run/test.toml
 sed '/^\[flow\]/,/^\[routing\]/s/^enabled = true/enabled = false/' /run/test.toml >/run/off.toml
 sed 's/^mode = "generic"/mode = "rps"/' /run/test.toml >/run/rps.toml
+# Legacy parsers reject unknown flow keys, even outside RPS mode.
+for mode in off test rps; do
+    sed '/^rps_adaptive =/d; /^rps_cooldown_ms =/d' "/run/$mode.toml" >"/run/old-$mode.toml"
+done
+if [[ ${RPS_ADAPTIVE:-0} == 1 ]]; then
+    sed -i 's/^rps_adaptive = false/rps_adaptive = true/' /run/rps.toml
+fi
 ip netns exec ns2 taskset -c 12 python3 tests/perf.py echo &
 echo_pid=$!
 function cleanup {
@@ -65,8 +72,9 @@ function run_sample {
     if [[ $mode == generic ]]; then cfg=/run/test.toml; fi
     if [[ $mode == rps ]]; then
         # The baseline may predate built-in RPS. Both runs must reach the same mask.
-        if [[ $label == new ]]; then cfg=/run/rps.toml; else mask=f0; fi
+        if [[ $label == new || ${RPS_ADAPTIVE:-0} == 1 ]]; then cfg=/run/rps.toml; else mask=f0; fi
     fi
+    if [[ $label == old ]]; then cfg=/run/old-${cfg##*/}; fi
     for dev in eth1 eth2; do
         file=/sys/class/net/$dev/queues/rx-0/rps_cpus
         echo "$mask" >"$file"

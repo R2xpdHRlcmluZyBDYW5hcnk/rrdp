@@ -172,9 +172,11 @@ impl Devices {
 type SavedMask = (String, u32, String, String);
 #[derive(Serialize, Deserialize, Default)]
 pub struct Journal {
-    // All queues share one immutable target. Old XDP journals only suspended RPS.
+    // Until a remap commits, either the old mask or the new one may be live.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rps_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rps_next: Option<String>,
     masks: Vec<SavedMask>,
     // Persist the batch before its first write. Both lists are restored
     // on exit, including a crash between the writes and the next save.
@@ -214,7 +216,7 @@ impl Journal {
         }
         let mut failures = Vec::new();
         for mask in self.pending.iter().rev() {
-            if let Err(e) = restore_mask(mask, self.rps_target.as_deref().unwrap_or("0")) {
+            if let Err(e) = restore_mask(mask, self.rps_target.as_deref().unwrap_or("0"), None) {
                 failures.push(e.to_string());
             }
         }
@@ -223,6 +225,7 @@ impl Journal {
         self.save()
     }
     pub fn reconcile_rps(&mut self, dev: &Devices) -> Result<()> {
+        self.abort_remap()?;
         self.rollback_rps()?;
         let Some(target) = &self.rps_target else {
             return Ok(());
@@ -273,6 +276,74 @@ impl Journal {
             return Err(e);
         }
         self.masks.append(&mut self.pending);
+        Ok(())
+    }
+    fn abort_remap(&mut self) -> Result<()> {
+        let Some(next) = self.rps_next.as_deref() else {
+            return Ok(());
+        };
+        let prior = self.rps_target.as_ref().context("missing RPS target")?;
+        let mut failures = Vec::new();
+        for (d, id, q, _) in self.masks.iter().rev() {
+            let mask = (d.clone(), *id, q.clone(), prior.clone());
+            if let Err(e) = restore_mask(&mask, next, None) {
+                failures.push(e.to_string());
+            }
+        }
+        ensure!(
+            failures.is_empty(),
+            "incomplete RPS remap rollback: {failures:?}"
+        );
+        self.rps_next = None;
+        self.save()
+    }
+    pub fn remap_rps(&mut self, selection: &Set) -> Result<()> {
+        ensure!(
+            !selection.is_empty()
+                && !self.masks.is_empty()
+                && self.pending.is_empty()
+                && self.rps_next.is_none(),
+            "RPS queues not ready"
+        );
+        let prior = self.rps_target.clone().context("RPS disabled")?;
+        let next = rps_mask(selection);
+        let check = |d: &str, id: u32, q: &str| -> Result<String> {
+            let path = rps_file(d, q);
+            ensure!(
+                index(d)? == id && same_mask(&read(&path)?, &prior),
+                "RPS ownership changed on {d}/{q}"
+            );
+            Ok(path)
+        };
+        // Preflight the entire batch before claiming the new mask.
+        for (d, id, q, _) in &self.masks {
+            check(d, *id, q)?;
+        }
+        self.rps_next = Some(next.clone());
+        if let Err(e) = self.save() {
+            self.rps_next = None;
+            return Err(e);
+        }
+        let result = (|| -> Result<()> {
+            for (d, id, q, _) in &self.masks {
+                let path = check(d, *id, q)?;
+                write(&path, &next)?;
+                ensure!(
+                    index(d)? == *id && same_mask(&read(&path)?, &next),
+                    "RPS remap readback {d}/{q}"
+                );
+            }
+            self.rps_target = self.rps_next.take();
+            self.save()
+        })();
+        if let Err(e) = result {
+            self.rps_target = Some(prior);
+            self.rps_next = Some(next);
+            self.abort_remap()
+                .with_context(|| format!("RPS remap failed: {e:#}"))?;
+            return Err(e);
+        }
+        info!("RPS remapped {prior} -> {next}");
         Ok(())
     }
     pub fn suspend_rps(&mut self, dev: &Devices, name: &str) -> Result<()> {
@@ -346,16 +417,18 @@ impl Journal {
         anyhow::bail!("IRQ {} readback mismatch", b.irq)
     }
 }
-fn restore_mask((d, i, q, old): &SavedMask, target: &str) -> Result<()> {
+fn restore_mask((d, i, q, old): &SavedMask, target: &str, next: Option<&str>) -> Result<()> {
     let p = rps_file(d, q);
     if !Path::new(&p).try_exists()? {
         return Ok(());
     }
-    if !crate::rules::restore_rps(
-        index(d)? == *i,
-        same_mask(&read(&p)?, target),
-        !same_mask(old, target),
-    ) {
+    let live = read(&p)?;
+    let owned = crate::rules::rps_owned(
+        same_mask(&live, target),
+        next.is_some(),
+        next.is_some_and(|v| same_mask(&live, v)),
+    );
+    if !crate::rules::restore_rps(index(d)? == *i, owned, !same_mask(old, &live)) {
         info!("SKIP changed RPS {d}/{q}");
         return Ok(());
     }
@@ -370,7 +443,11 @@ pub fn restore() -> Result<()> {
     let j: Journal = serde_json::from_slice(&fs::read(STATE)?)?;
     let mut failures = Vec::new();
     for mask in j.pending.iter().rev().chain(&j.masks) {
-        if let Err(e) = restore_mask(mask, j.rps_target.as_deref().unwrap_or("0")) {
+        if let Err(e) = restore_mask(
+            mask,
+            j.rps_target.as_deref().unwrap_or("0"),
+            j.rps_next.as_deref(),
+        ) {
             failures.push(e.to_string());
         }
     }

@@ -5,13 +5,33 @@ use vstd::prelude::*;
 
 #[cfg(not(verus_keep_ghost))]
 macro_rules! verus {
-    ($(pub fn $name:ident($($x:ident: $t:ty),*) -> ($result:ident: $ty:ty)
+    ($($(#[verifier::nonlinear])? pub fn $name:ident($($x:ident: $t:ty),*) -> ($result:ident: $ty:ty)
        ensures $condition:expr, $body:block)*) => {
         $(pub fn $name($($x:$t),*) -> $ty $body)*
     };
 }
 
 verus! {
+    #[verifier::nonlinear]
+    pub fn rps_spare(capacity:u32,busy:u32) -> (score:u64)
+        ensures score == (capacity as int) * (10000 - (if busy > 10000 {10000int} else {busy as int})),
+    {
+        let idle = 10000u32.saturating_sub(busy);
+        (capacity as u64) * (idle as u64)
+    }
+
+    pub fn rps_ready(repeated:bool,changed:bool,cooling:bool,subset:bool,nonempty:bool) -> (ok:bool)
+        ensures ok == (repeated && changed && !cooling && subset && nonempty),
+    {
+        repeated && changed && !cooling && subset && nonempty
+    }
+
+    pub fn rps_owned(matches_live:bool,staged:bool,matches_next:bool) -> (ok:bool)
+        ensures ok == (matches_live || (staged && matches_next)),
+    {
+        matches_live || (staged && matches_next)
+    }
+
     pub fn rps_add(word:u32,cpu:u32) -> (out:u32)
         ensures out == (word | (1u32 << (cpu % 32))),
     {

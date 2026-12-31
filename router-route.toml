@@ -23,6 +23,9 @@ interfaces = ["eth0", "eth1"]
 # rps 按 monitor.cpus 设置每个接收队列，不挂载 XDP。
 # generic 使用通用 XDP。native 要求驱动支持 redirect。以下权重和桶参数仅用于 XDP。
 mode = "generic"
+# 仅用于 rps。启用后按核心算力和负载调整参与集合，可能改变已有连接的接收核心。
+rps_adaptive = false
+rps_cooldown_ms = 30000
 # 只让负载不超过最闲核加此差值的核心接收新分配，按剩余容量加权。
 slack_points = 20
 choices = 256

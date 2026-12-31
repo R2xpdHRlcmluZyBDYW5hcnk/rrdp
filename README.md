@@ -107,7 +107,14 @@ IPv6 邻居探测使用独立的确认通道。中继在添加临时 `/128` 路�
 
 要使用 Linux 接收包分流（RPS），在现有配置中将 `flow.enabled` 设为 `true`、`flow.mode` 设为 `"rps"`，并将 `flow.interfaces` 设为需要管理的接口。它与 `generic`、`native` 两种 XDP 模式互斥。`flow.enabled = false` 保持队列原状。TCX 和 IRQ 调度各自独立。
 
-RPS 为每个受管接口的所有接收队列写入同一组 `monitor.cpus`。例如 `"4-7"` 对应十六进制 `f0`，`"4,6-7"` 对应 `d0`。`"auto"` 使用在线 CPU 与服务进程允许集合的交集。手动指定的 CPU 必须全部可用。内核按流哈希分配后续处理，各核工作量可能不同。XDP 的权重、队列和闲置重选参数不参与 RPS 调度。
+`monitor.cpus` 决定 RPS 的候选范围。`"auto"` 使用全部在线且服务进程有权使用的 CPU，显式列表中的 CPU 必须全部可用。启动时所有受管接收队列使用完整候选集合。例如 `"4-7"` 对应十六进制 `f0`，`"4,6-7"` 对应 `d0`。默认保持此掩码。XDP 的权重、队列和闲置重选参数不参与 RPS 调度。
+
+在 `[flow]` 中设置 `rps_adaptive = true` 可开启动态选核。启动时读取各核的 `cpu_capacity`，有缺失或超出 1 至 1024 范围时统一按等算力处理。每隔 `monitor.interval_ms` 读取每核忙碌率，新样本和历史均值各占一半。连续两次得到相同的新集合才调整，成功后至少等待 `rps_cooldown_ms`（默认 30000 毫秒）。采样不完整或同时迁移 IRQ 时重新采样。
+
+- 同算力时，最忙核达到 50% 且与最闲核相差至少 20 个百分点才缩小集合。至少保留一半核心。最忙核低于 40% 或差距小于 10 个百分点时恢复完整集合。
+- 不同算力混用时，最忙核达到 5% 即按每核算力乘以空闲比例估算余量。每类核心的参与数取该类总余量除以单核最大余量的四舍五入值。同一类优先选择较空闲的核，已参与的核有 5 个百分点的保留优势。最忙核低于 2.5% 或所有核均饱和时恢复完整集合。
+
+Linux RPS 在当前掩码内按流哈希选核。单个接收队列只能通过参与核数近似调节各类核心的流量占比，不能保证各核负载相等，也不能拆分一条热点流。改变掩码可能使已有连接换核并短暂乱序。需要固定映射时保留 `rps_adaptive = false`。信息级日志可查看启动算力与掩码切换。
 
 先停止其他管理同一队列的脚本或服务，确认队列未启用 RFS（`rps_flow_cnt` 为零）。执行 `router-route check /etc/router-route/config.toml` 后重启 `router-route.service`。可用 `cat /sys/class/net/eth0/queues/rx-*/rps_cpus` 核对目标网卡，替换为实际接口名。未出现的接口在后续监控周期重试。
 
@@ -166,6 +173,7 @@ sudo bash tests/geoip.sh "$bin"
 sudo bash tests/links.sh "$bin"
 sudo bash tests/events.sh "$bin"
 sudo bash tests/rps.sh "$bin"
+sudo bash tests/adaptive.sh "$bin"
 sudo env RELAY6="$PWD/target/protocols/x86_64-unknown-linux-musl/release/ipv6-relay" bash tests/probes.sh "$bin"
 sudo env TEST_DB=/var/lib/router-route/geoip.dat \
     RELAY4="$PWD/target/protocols/x86_64-unknown-linux-musl/release/ipv4-relay" \
@@ -173,7 +181,7 @@ sudo env TEST_DB=/var/lib/router-route/geoip.dat \
     bash tests/route.sh "$bin"
 ```
 
-GeoIP 热更新测试使用 OpenSSL 在隔离命名空间内生成临时证书。接口测试只操作该测试创建的虚拟设备。RPS 测试需要 CPU 4 至 7，覆盖掩码选择、部分写入失败、接口重建、外部改动和崩溃恢复。RPS 证明假设队列身份在检查与写入之间稳定，单次掩码写入原子完成。Verus 检查字内置位和恢复条件，Z3 检查跨字 CPU 选择和任意已写入子集的恢复。
+GeoIP 热更新测试使用 OpenSSL 在隔离命名空间内生成临时证书。接口测试只操作该测试创建的虚拟设备。RPS 测试需要 CPU 4 至 7，覆盖掩码选择、部分写入失败、接口重建、外部改动和崩溃恢复。动态测试在私有挂载命名空间内提供可重复的 CPU 计数和算力。RPS 证明假设队列身份在检查与写入之间稳定，单次掩码写入原子完成。Verus 检查字内置位、余量、切换和恢复条件。Z3 检查跨字 CPU 选择、混合算力分组取整、候选集合约束和任意已写入子集的恢复。证明不涵盖流量分布、吞吐或包序。
 
 ### 开发机本地回环对照
 
@@ -189,7 +197,7 @@ sudo bash tests/scans.sh "$bin"
 
 scans.sh 在没有路由变更、未启用中继的环境里，统计启动后连续 10 个监控周期调用 ip 命令和全量扫描的次数。开启中继后，每周期另需检查 IPv4 和 IPv6 代理邻居。
 
-RPS 对照由脚本为旧程序预设掩码，新程序通过内置 RPS 写入。两侧均检查实际掩码为 `f0`，并核对退出后的恢复结果。
+RPS 对照默认由脚本为旧程序预设掩码，新程序通过内置 RPS 写入。对比内置静态 RPS 和动态 RPS 时，使用支持静态 RPS 的旧程序，设置环境变量 `MODES=rps RPS_ADAPTIVE=1`。两侧均检查初始掩码为 `f0`，并核对退出后的恢复结果。
 
 1000 流模式使用 10 对 iperf3 进程，每对建立 100 条 TCP 数据连接，套接字缓冲参数为 `-w 64K`。发送端绑定 CPU 8 到 18 中的偶数核，接收端绑定 20 到 30 中的偶数核。需要足够的内存和线程配额。预热 2 秒后每组至少测 5 秒。脚本在启动 4 秒时用 ss 逐一核对 1000 条数据连接和 10 条控制连接，确认每条数据流均收到数据。吞吐为 10 个进程报告的接收速率之和，重传为发送端总数。多流模式不运行单流延迟和程序计时。
 

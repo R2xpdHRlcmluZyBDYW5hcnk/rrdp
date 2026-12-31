@@ -146,3 +146,44 @@ prove('RPS rollback restores any applied subset, including repeated recovery',
       [Not(replaced), Not(edited)], restored != saved)
 prove('RPS rollback preserves new device or divergent administrator mask',
       [Or(replaced, And(edited, external != desired))], restored != external)
+
+# For one capacity class, total is the sum of n spare scores. Each score
+# lies between zero and the global peak. At least one class contains it.
+n, peak, total, whole, rem = Ints('class_size peak total whole rem')
+division = [n > 0, n <= 65536, peak > 0, peak <= 10240000,
+            total >= 0, total <= n * peak, total == whole * peak + rem,
+            rem >= 0, rem < peak]
+count = whole + If(2 * rem >= peak, 1, 0)
+prove('RPS class sum plus rounding bias fits u64', division,
+      total + peak / 2 >= 2**64)
+prove('RPS rounded count matches integer implementation', division,
+      count != (total + peak / 2) / peak)
+prove('RPS counts fit each class and keep a peak CPU class', division,
+      Or(count < 0, count > n, And(total >= peak, count == 0)))
+error = count * peak - total
+prove('RPS mixed class rounding error at most half a slot', division,
+      Or(2 * error > peak, 2 * error < -peak))
+
+# An accepted remap is one step of the controller, starting with the
+# whole allowed pool. The two sample decisions and deadline are arbitrary.
+pool, current, proposed, previous = BitVecs('pool current proposed previous', 64)
+now, deadline = Ints('now deadline')
+accept = And(proposed == previous, proposed != current, now >= deadline,
+             proposed & ~pool == 0, proposed != 0)
+result = If(accept, proposed, current)
+prove('RPS pool invariant, confirmation and cooldown',
+      [current != 0, current & ~pool == 0],
+      Or(result == 0, result & ~pool != 0,
+         And(result != current, Or(now < deadline, previous != result))))
+
+# Under the same queue ownership assumptions as initial activation, the
+# journal records both masks before the first write, until the last commit.
+next_mask, = BitVecs('rps_next', 32)
+live = If(Or(replaced, edited), external, If(applied, next_mask, desired))
+recover = If(And(Not(replaced), Or(live == desired, live == next_mask)), saved, live)
+undo = If(And(Not(replaced), live == next_mask), desired, live)
+prove('RPS interrupted remap recovers original or aborts to prior mask',
+      [Not(replaced), Not(edited)], Or(recover != saved, undo != desired))
+prove('RPS interrupted remap preserves a third mask or replaced device',
+      [Or(replaced, And(edited, external != desired, external != next_mask))],
+      Or(recover != external, undo != external))

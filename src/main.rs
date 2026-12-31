@@ -9,6 +9,7 @@ macro_rules! info {
     }};
 }
 
+mod adaptive;
 mod device;
 mod endpoint;
 mod fast;
@@ -45,6 +46,8 @@ fn monitor(cfg: &Config, mode: &str) -> Result<()> {
     let pool = cfg.cpus()?;
     let xdp_enabled = cfg.flow.enabled && cfg.flow.mode != Mode::Rps;
     let rps = (cfg.flow.enabled && cfg.flow.mode == Mode::Rps).then(|| device::rps_mask(&pool));
+    let mut adaptive = (rps.is_some() && cfg.flow.rps_adaptive)
+        .then(|| adaptive::Adaptive::detect(&pool, cfg.flow.rps_cooldown_ms));
     let mut dev = match Devices::scan(cfg) {
         Ok(dev) => dev,
         Err(e) if mode == "run" => {
@@ -126,6 +129,7 @@ fn monitor(cfg: &Config, mode: &str) -> Result<()> {
         }
         ensure!(cfg.cpus()? == pool, "effective CPU set changed, restarting");
         let busy = current.busy(&prev, &pool);
+        let mut rps_ready = false;
         let links = (|| -> Result<Links> {
             let scan = Devices::scan(cfg)?;
             if scan != dev {
@@ -138,11 +142,14 @@ fn monitor(cfg: &Config, mode: &str) -> Result<()> {
                 x.reconcile(&dev, &cfg.flow.mode, &mut journal)?;
             } else if let Err(e) = journal.reconcile_rps(&dev) {
                 eprintln!("RPS activation deferred: {e:#}");
+            } else {
+                rps_ready = !dev.queues.is_empty();
             }
             dev.validate(xdp_enabled)?;
             dev.links(&pool)
         })()
         .unwrap_or_else(|e| {
+            rps_ready = false;
             eprintln!("CPU steering deferred: {e:#}");
             Links::new()
         });
@@ -174,9 +181,21 @@ fn monitor(cfg: &Config, mode: &str) -> Result<()> {
             decision.decide(&cfg.irq, &links, &active, &busy, start.elapsed())
         };
         if let Some((link, d)) = next {
+            rps_ready = false;
             if cfg.cpus()? == pool && dev.links(&pool).is_ok_and(|now| now == links) {
                 if let Err(e) = journal.migrate(&link, d, &cfg.irq) {
                     eprintln!("IRQ migration deferred: {e:#}");
+                }
+            }
+        }
+        if let Some(planner) = &mut adaptive {
+            if !rps_ready {
+                planner.reset_samples();
+            } else if let Some(selection) = planner.observe(&busy, start.elapsed()) {
+                ensure!(cfg.cpus()? == pool, "CPU set changed during RPS selection");
+                match journal.remap_rps(&selection) {
+                    Ok(()) => planner.committed(selection, start.elapsed()),
+                    Err(e) => eprintln!("RPS remap deferred: {e:#}"),
                 }
             }
         }

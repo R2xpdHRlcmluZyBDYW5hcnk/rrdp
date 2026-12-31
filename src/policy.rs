@@ -44,6 +44,10 @@ pub struct Flow {
     pub enabled: bool,
     pub interfaces: Vec<String>,
     pub mode: Mode,
+    #[serde(default)]
+    pub rps_adaptive: bool,
+    #[serde(default = "default_rps_cooldown")]
+    pub rps_cooldown_ms: u64,
     pub slots: u32,
     pub choices: u32,
     pub queue_size: u32,
@@ -83,6 +87,9 @@ pub fn packaged<T: serde::de::DeserializeOwned>(keys: &[&str]) -> T {
 
 fn default_log_level() -> LogLevel {
     packaged(&["monitor", "log_level"])
+}
+fn default_rps_cooldown() -> u64 {
+    packaged(&["flow", "rps_cooldown_ms"])
 }
 
 pub fn list(s: &str) -> Result<Set> {
@@ -159,6 +166,7 @@ impl Config {
                 && i.cooldown_ms > 0,
             "invalid IRQ settings"
         );
+        ensure!(f.rps_cooldown_ms > 0, "invalid RPS cooldown");
         ensure!(
             f.slack_points <= 100
                 && f.slots > 0
