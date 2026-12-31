@@ -116,20 +116,33 @@ pub unsafe extern "C" fn router_route(ctx: *mut xdp_md) -> u32 {
         return PASS;
     };
     let bucket = rf_slots.get(&(id % c.slots));
-    let selected = rf_choices.get(&(bpf_get_prandom_u32() % c.choices));
-    if bucket.is_null() || selected.is_null() {
+    if bucket.is_null() {
         s.passed += 1;
         return PASS;
     }
-    let choice = *selected;
     let now = bpf_ktime_get_ns();
     let idle = c.idle;
+    let choices = c.choices;
     let lock = &raw mut (*bucket).lock;
     bpf_spin_lock(lock);
-    let last = (*bucket).last;
-    let fresh = decision::reassign(last, now, idle);
-    if fresh {
-        (*bucket).cpu = choice
+    let mut last = (*bucket).last;
+    let mut fresh = false;
+    if decision::reassign(last, now, idle) {
+        // Helpers are forbidden under a BPF spin lock. Another CPU may
+        // have refreshed the bucket before we reacquire it.
+        bpf_spin_unlock(lock);
+        let selected = rf_choices.get(&(bpf_get_prandom_u32() % choices));
+        if selected.is_null() {
+            s.passed += 1;
+            return PASS;
+        }
+        let choice = *selected;
+        bpf_spin_lock(lock);
+        last = (*bucket).last;
+        fresh = decision::reassign(last, now, idle);
+        if fresh {
+            (*bucket).cpu = choice
+        }
     }
     if now > last {
         (*bucket).last = now

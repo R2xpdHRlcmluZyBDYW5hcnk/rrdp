@@ -12,6 +12,7 @@ use std::{
     os::unix::fs::MetadataExt,
     path::Path,
     process::{Command, Stdio},
+    time::{Duration, Instant},
 };
 
 #[derive(Deserialize, Clone, Debug)]
@@ -258,6 +259,7 @@ pub fn service_ids(r: &Routing) -> Result<Vec<(String, u64)>> {
     }
     Ok(out)
 }
+mod notify;
 mod updates;
 pub use updates::fetch;
 
@@ -527,6 +529,20 @@ fn source_nat(patterns: &[String], name: &str) -> bool {
             .map_or(p == name, |head| name.starts_with(head))
     })
 }
+fn proxies(r: &Routing, ids: &BTreeMap<String, u32>) -> Result<BTreeSet<(u32, IpAddr)>> {
+    let mut proxies = BTreeSet::new();
+    if r.relay_io.enabled {
+        for fam in ["-4", "-6"] {
+            let neighbors = ip(&format!("-j {fam} neigh show proxy"))?;
+            for entry in serde_json::from_str::<Vec<serde_json::Value>>(&neighbors)? {
+                if let Some(&id) = ids.get(entry["dev"].as_str().unwrap_or_default()) {
+                    proxies.insert((id, entry["dst"].as_str().context("proxy address")?.parse()?));
+                }
+            }
+        }
+    }
+    Ok(proxies)
+}
 fn snapshot(r: &Routing, previous: Option<&Snapshot>) -> Result<Snapshot> {
     let mut s = Snapshot {
         services: service_ids(r)?,
@@ -640,16 +656,8 @@ fn snapshot(r: &Routing, previous: Option<&Snapshot>) -> Result<Snapshot> {
     // Reserve configured IDs while allocating dynamic ports, but publish
     // only real ifindices. An absent egress has a zeroed slot in rr_ports.
     ids.retain(|_, id| s.ports.contains_key(id));
+    s.proxies = proxies(r, &ids)?;
     for fam in ["-4", "-6"] {
-        if r.relay_io.enabled {
-            let neighbors = ip(&format!("-j {fam} neigh show proxy"))?;
-            for entry in serde_json::from_str::<Vec<serde_json::Value>>(&neighbors)? {
-                if let Some(&id) = ids.get(entry["dev"].as_str().unwrap_or_default()) {
-                    s.proxies
-                        .insert((id, entry["dst"].as_str().context("proxy address")?.parse()?));
-                }
-            }
-        }
         import_routes(fam, "main", &ids, &mut s.paths)?;
         if r.import_policy {
             import_rules(fam, &ids, &mut s.layers)?
@@ -672,6 +680,11 @@ pub fn plan(r: &Routing) -> Result<String> {
     ))
 }
 pub struct Runtime {
+    events: Option<std::os::fd::OwnedFd>,
+    scanned: Instant,
+    // An oversized pending snapshot must still count against the GeoIP
+    // budget. A smaller GeoIP update can then unblock it.
+    pending_base: Option<u64>,
     fast: fast::Fast,
     snapshot: Snapshot,
     geo: updates::State,
@@ -692,21 +705,33 @@ impl Runtime {
             fetch(r)?;
         }
         let geo = updates::State::new(r)?;
+        // Subscribe before dumping, so a change during the dump stays queued.
+        let events = match notify::subscribe() {
+            Ok(fd) => Some(fd),
+            Err(e) => {
+                eprintln!("Route notifications unavailable, polling: {e}");
+                None
+            }
+        };
         let snapshot = snapshot(r, None)?;
         let fast = fast::Fast::open(r, &snapshot, geo.database())?;
         crate::relay_io::start(r, interval)?;
         Ok(Self {
+            events,
+            scanned: Instant::now(),
+            pending_base: None,
             fast,
             snapshot,
             geo,
         })
     }
-    pub fn poll(&mut self, r: &Routing, report: bool) -> Result<()> {
+    fn refresh(&mut self, r: &Routing) -> Result<()> {
         let now = snapshot(r, Some(&self.snapshot))?;
-        let observed_base = fast::routing_prefixes(&now);
-        // Keep link management independent of a rejected GeoIP candidate.
+        self.scanned = Instant::now();
+        self.pending_base = None;
         if self.snapshot != now || self.fast.retry_links {
             if let Err(e) = fast::capacity(&now, self.geo.database(), r.conntrack.prefixes) {
+                self.pending_base = Some(fast::routing_prefixes(&now));
                 eprintln!("Routing snapshot retained: {e:#}");
             } else {
                 self.fast.refresh(r, &now, self.geo.database())?;
@@ -714,11 +739,62 @@ impl Runtime {
                 info!("Routing snapshot refreshed");
             }
         }
-        self.geo
-            .poll(r, &self.snapshot, &mut self.fast, observed_base);
+        Ok(())
+    }
+    pub fn poll(&mut self, r: &Routing, report: bool) -> Result<()> {
+        // Service inodes and proxy neighbours may change without a route event.
+        let age = self
+            .scanned
+            .elapsed()
+            .as_millis()
+            .try_into()
+            .unwrap_or(u64::MAX);
+        if crate::rules::rescan(
+            self.events.is_some(),
+            self.pending_base.is_some() || self.fast.retry_links,
+            age,
+        ) || service_ids(r)? != self.snapshot.services
+            || proxies(r, &self.snapshot.devices)? != self.snapshot.proxies
+        {
+            self.refresh(r)?;
+        }
+        let base = self
+            .pending_base
+            .unwrap_or_else(|| fast::routing_prefixes(&self.snapshot));
+        self.geo.poll(r, &self.snapshot, &mut self.fast, base);
         if report {
             self.fast.stats()?;
         }
         Ok(())
+    }
+
+    pub fn wait(&mut self, r: &Routing, interval: Duration) -> Result<()> {
+        let start = Instant::now();
+        loop {
+            let left = interval.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                return Ok(());
+            }
+            let Some(fd) = &self.events else {
+                std::thread::sleep(left);
+                return Ok(());
+            };
+            let event = match notify::ready(fd, left) {
+                Ok(false) => return Ok(()),
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(e) => Err(e),
+                Ok(true) => {
+                    std::thread::sleep(
+                        Duration::from_millis(40).min(interval.saturating_sub(start.elapsed())),
+                    );
+                    notify::drain(fd)
+                }
+            };
+            if let Err(e) = event {
+                eprintln!("Route notifications failed, polling: {e}");
+                self.events = None;
+            }
+            self.refresh(r)?;
+        }
     }
 }

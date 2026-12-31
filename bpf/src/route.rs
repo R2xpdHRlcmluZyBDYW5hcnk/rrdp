@@ -10,6 +10,8 @@ use core::{
 const NEXT: i32 = -1;
 const PASS: i32 = 0;
 const DROP: i32 = 2;
+// Internal track() result. Only a miss can enter start_session().
+const NEW_FLOW: i32 = 3;
 const SECOND: u64 = 1_000_000_000;
 const IP: u32 = 0x0008;
 const V6: u32 = 0xdd86;
@@ -73,7 +75,7 @@ record!(Config {
     max4: u32,
     max6: u32,
     cache: u32,
-    reserved: u32,
+    rpf: u32,
     local4: u32,
     local6: u32
 });
@@ -291,7 +293,15 @@ unsafe fn begin(s: *mut Skb) -> *mut Packet {
     if p.is_null() || cfg.is_null() || id.is_null() {
         return ptr::null_mut();
     }
-    for i in 0..size_of::<Packet>() / 8 {
+    // Config is completely overwritten below. Clear both sides, including
+    // padding, without relying on the field order of any other record.
+    const START: usize = core::mem::offset_of!(Packet, cfg);
+    const END: usize = START + size_of::<Config>();
+    const { assert!(START % 8 == 0 && END % 8 == 0 && size_of::<Packet>() % 8 == 0) };
+    for i in 0..START / 8 {
+        p.cast::<u64>().add(i).write_volatile(0);
+    }
+    for i in END / 8..size_of::<Packet>() / 8 {
         p.cast::<u64>().add(i).write_volatile(0);
     }
     copy_words(ptr::addr_of_mut!((*p).cfg), cfg);
@@ -731,7 +741,7 @@ unsafe extern "C" fn track(p: *mut Packet) -> i32 {
             rr_ct.delete(&key)
         }
         p.key.zone = p.input as u16;
-        return start_session(p);
+        return NEW_FLOW;
     }
     if p.later != 0 && p.frag_generation != (*f).generation {
         return -2;
@@ -1464,8 +1474,7 @@ pub unsafe extern "C" fn rr_forward(s: *mut Skb) -> i32 {
     if local && p.path.kind != 2 {
         return host_verdict(s, p, stats);
     }
-    if !local {
-        policy(p);
+    if decision::check_source(local, p.cfg.rpf) {
         let bits = match lookup(p, p.key.src, 0).as_ref() {
             Some(src) if !matches!(src.kind, 2 | 4) => 1 + 2 * (src.id == p.input) as u32,
             _ => 0,
@@ -1507,6 +1516,15 @@ pub unsafe extern "C" fn rr_forward(s: *mut Skb) -> i32 {
     if ok == 0 && local {
         return host_verdict(s, p, stats);
     }
+    // Preserve the main-table result until we know the direction. New
+    // flows and untracked packets need the policy path for onlink rules.
+    let resolved = ok == NEW_FLOW || (ok == 0 && p.cfg.strict == 0);
+    if resolved && p.cfg.table_count != 0 {
+        policy(p);
+    }
+    if ok == NEW_FLOW {
+        ok = start_session(p)
+    }
     if ok == 0 && p.cfg.strict == 0 {
         ok = untracked(p)
     }
@@ -1538,8 +1556,24 @@ pub unsafe extern "C" fn rr_forward(s: *mut Skb) -> i32 {
     }
     let dst = if p.reply != 0 { p.flow.xip } else { p.key.dst };
     let mut nh = if p.key.af == 4 { v4(out.gw4) } else { out.gw6 };
-    if same(nh, [0; 4]) {
-        if p.reply != 0 {
+    let fixed = !same(nh, [0; 4]);
+    if decision::needs_policy(
+        resolved,
+        p.reply != 0,
+        out.l3 != 0,
+        fixed,
+        p.cfg.table_count,
+    ) {
+        policy(p);
+    }
+    if !fixed && out.l3 == 0 {
+        if decision::reuse_main(p.reply != 0, same(dst, p.key.dst)) {
+            // local_dst already resolved this exact address in the same
+            // snapshot. A translated reply must resolve the original peer.
+            if p.path.id == id {
+                nh = p.path.via
+            }
+        } else if p.reply != 0 {
             if let Some(rt) = lookup(p, dst, 0).as_ref() {
                 if rt.id == id {
                     nh = rt.via

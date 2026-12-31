@@ -12,6 +12,12 @@ macro_rules! verus {
 }
 
 verus! {
+    pub fn rescan(listening:bool,retry:bool,age_ms:u64) -> (due:bool)
+        ensures due == (!listening || retry || age_ms >= 30000),
+    {
+        !listening || retry || age_ms >= 30000
+    }
+
     // The two banks each have an independent budget. Avoid a wrapping sum.
     pub fn fits_bank(base:u64,geo:u64,limit:u64) -> (ok:bool)
         ensures ok == (base as int + geo as int <= limit as int),

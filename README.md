@@ -56,7 +56,11 @@ masquerade6 = false
 
 接口按实际入口匹配，本机输出按原始出口匹配。启用 local_output 后，本机普通应用无需改代理或网关设置。Linux 完成套接字处理和初始选路，TCX 在受管设备出口对新流匹配相同的路由规则。direct 保留系统已选接口，明确选择其他出口时重定向。未进入设备出口的数据，例如回环、本地投递、无可用初始路由或被主机 OUTPUT 拦截的包，不经过此钩子。已有 TCP 会话不会因为启动服务被重新选路。
 
-LAN 和具名出口可以晚于服务启动。配置的接口缺失或被设置为 down 时保留其编号，命中该出口的流量丢弃，不自动改走 direct。其他接口继续按可用路由工作。地址伪装等待对应地址族获得可用地址。接口恢复或被同名重建后，程序在后续轮询中按当前接口索引自动接管，并重新检查 XDP 和 IRQ。索引或地址变化时原连接可能需要重建。关闭管理口本身仍会中断经该口的管理连接。
+LAN 和具名出口可以晚于服务启动。配置的接口缺失或被设置为 down 时保留其编号，命中该出口的流量丢弃，不自动改走 direct。其他接口继续按可用路由工作。地址伪装等待对应地址族获得可用地址。接口恢复或被同名重建后，程序按当前接口索引自动接管，XDP 和 IRQ 在监控周期内重新检查。索引或地址变化时原连接可能需要重建。关闭管理口本身仍会中断经该口的管理连接。
+
+守护进程通过 Netlink 订阅接口、IPv4 和 IPv6 地址、路由及策略规则的变化。收到通知后最多等待 40 毫秒合并突发事件，再重新读取系统快照。接收队列溢出也会触发重读。即使没有通知，上次扫描满 30 秒后的首个监控周期也会重新扫描。订阅失败时恢复逐周期扫描。服务的 cgroup 标识、启用中继时的代理邻居和 GeoIP 文件仍按监控周期检查。
+
+XDP 仅在 CPU 桶首次分配或闲置到期时选取候选 CPU，提交前再次加锁检查。`idle_ms = 0` 表示不按空闲时间重选。TCX 在 `reverse_path = "off"` 时跳过源地址查表。已建立会话仍检查状态、接口和地址，按需解析动态网关。回程目的地址未被转换时可复用当前报文的主表查询结果，不跨报文保存下一跳。
 
 auto_interfaces 自动发现本网络命名空间中已启用的以太网接口、三层 TUN 和容器网桥，跳过回环和从属端口。新接口在下一次成功刷新后生效。动态接口按名称匹配，回程按会话的原始接口和 ifindex 校验。容器进程和另一命名空间的服务使用接口、地址、端口和协议匹配。masquerade4_from、masquerade6_from 按入口名或末尾通配符对发往其他以太网接口的包启用地址伪装，默认列表为空。
 
@@ -150,6 +154,7 @@ bin=target/x86_64-unknown-linux-gnu/release/router-route
 sudo env ROUTER_BPF_DIR="$ROUTER_BPF_DIR" bash tests/netns.sh "$bin"
 sudo bash tests/geoip.sh "$bin"
 sudo bash tests/links.sh "$bin"
+sudo bash tests/events.sh "$bin"
 sudo env RELAY6="$PWD/target/protocols/x86_64-unknown-linux-musl/release/ipv6-relay" bash tests/probes.sh "$bin"
 sudo env TEST_DB=/var/lib/router-route/geoip.dat \
     RELAY4="$PWD/target/protocols/x86_64-unknown-linux-musl/release/ipv4-relay" \
@@ -159,6 +164,28 @@ sudo env TEST_DB=/var/lib/router-route/geoip.dat \
 
 GeoIP 热更新测试使用 OpenSSL 在隔离命名空间内生成临时证书。接口测试只操作该测试创建的虚拟设备。
 
+### 开发机本地回环对照
+
+使用同一工具链编译两个版本，保存旧版可执行文件为 `/tmp/router-route-old`。另需 iperf3、taskset、CPU 4 至 7、10 和 12，以及可在隔离 veth 上配置 RPS 的内核。以下命令从仓库根目录运行。
+
+```sh
+sudo env ROUNDS=8 bash tests/perf.sh /tmp/router-route-old "$bin" >runs.csv
+sudo env ROUNDS=10 MODES=generic TCP_SECONDS=10 bash tests/perf.sh /tmp/router-route-old "$bin" >long.csv
+sudo env STREAMS=1000 ROUNDS=6 TCP_SECONDS=5 bash tests/perf.sh /tmp/router-route-old "$bin" >streams.csv
+sudo bash tests/scans.sh /tmp/router-route-old
+sudo bash tests/scans.sh "$bin"
+```
+
+scans.sh 在没有路由变更、未启用中继的环境里，统计启动后连续 10 个监控周期调用 ip 命令和全量扫描的次数。开启中继后，每周期另需检查 IPv4 和 IPv6 代理邻居。
+
+1000 流模式使用 10 对 iperf3 进程，每对建立 100 条 TCP 数据连接，套接字缓冲参数为 `-w 64K`。发送端绑定 CPU 8 到 18 中的偶数核，接收端绑定 20 到 30 中的偶数核。需要足够的内存和线程配额。预热 2 秒后每组至少测 5 秒。脚本在启动 4 秒时用 ss 逐一核对 1000 条数据连接和 10 条控制连接，确认每条数据流均收到数据。吞吐为 10 个进程报告的接收速率之和，重传为发送端总数。多流模式不运行单流延迟和程序计时。
+
+两个本机网络命名空间通过两对 veth 和 TCX 双向通信，关闭内核普通转发，不经过物理网卡。使用 IPv4 单流、关闭地址转换和 GeoIP，每轮交替新旧顺序。generic 使用通用 XDP，off 只用 TCX，rps 在 TCX 上搭配内核接收包分流。每组先测空载 64 字节 UDP 回显，预热 100 次后取 1000 次的往返时间中位数和第 99 百分位数。TCP 预热 1 秒，默认测 2 秒，记录接收吞吐和发送重传。最后用 BPF_PROG_TEST_RUN 分别测已挂载的 TCX 和 XDP 程序，每批 64 次，预热 20 批后取 201 批的中位数。该耗时不包含实际排队、物理网卡和线路传输，不能直接推算设备吞吐。
+
+### 构建和证明范围
+
 未设置 ROUTER_BPF_DIR 时 Cargo 自动调用 build-bpf.sh。设置该变量时每次修改 bpf 源码后先重新生成对象。BPF_TOOLCHAIN 可指定带 rust-src 的 nightly 工具链。发布构建在 WSL 中使用 rustc 1.103.0-nightly、bpf-linker 0.13.0 和 bpfel v3，测试计数程序单独编译，不在守护进程中运行。
+
+快路径证明假设每个报文读取同一快照、配置完整复制、决策表已初始化。Verus 检查源地址校验、策略查询、回程复用和定期重扫的判定函数。Z3 对照立即查询与延迟查询的下一跳和准入路径，检查 CPU 桶重新加锁后的并发写入、临时区按字节清零、反向路径判断及重新扫描条件。事件模型不保证内核通知的送达时限，真实通知和在用会话的变化由 tests/events.sh 检查。
 
 Verus 直接检查数据平面的默认动作、不可用出口的拒绝条件、接口身份、CPU 重选条件、MSS 上限、接口上限合并、本机与过境的学习条件、缓存使用范围和过大报文的数值约束，控制平面中生成 TCP、UDP、ICMP、反向校验和准入决策表的函数，以及组件的协议判断和记录长度边界。GeoIP 证明在单写者和表选择器原子更新的前提下检查容量计算和事务模型，验证候选数据无效、超限、写入或切换失败时仍选择原表。IPv6 探测验证检查协议版本、发送状态和确认记录的长度。临时路由生命周期模型假设每条有序通道只有一个未完成的请求，通道异常后丢弃，路由清理成功。CPU 桶证明假设单桶加锁，报文证明假设输入元组、方向、单调时钟与表索引正确。Z3 另检查 CPU 和规则优先级模型。证明范围不覆盖内核、硬件、外部组件或整个 eBPF 指令序列。

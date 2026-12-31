@@ -256,7 +256,7 @@ impl Fast {
             m.maximum_ipv4,
             m.maximum_ipv6,
             m.cache_seconds,
-            0,
+            r.rpf(),
             m.local_max_mss.ipv4.into(),
             m.local_max_mss.ipv6.into(),
         ];

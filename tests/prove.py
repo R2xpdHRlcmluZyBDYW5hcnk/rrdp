@@ -56,3 +56,73 @@ prove('first matching endpoint rule wins even with overlapping later rules',
       [match,later],chosen != a)
 prove('any failed conjunct falls through to remaining rules',
       [Not(match)], chosen != If(later,b,suffix))
+
+# A hot bucket commits while holding the first lock. On the cold path,
+# the candidate comes from a valid choice array outside the lock. A competing
+# packet may finish before reacquisition. The second test is the commit point.
+def needs_choice(stamp, t):
+    return Or(stamp == zero, And(idle != zero, UGT(t, stamp), UGE(t-stamp, idle)))
+
+cold = needs_choice(last, t1)
+other_time, other_cpu = step(last, old, t2, c2)
+linear_time = If(cold, other_time, last)
+linear_cpu = If(cold, other_cpu, old)
+ref_t, ref_c = step(linear_time, linear_cpu, t1, c1)
+second = And(cold, needs_choice(other_time, t1))
+commit_t = If(UGT(t1, linear_time), t1, linear_time)
+commit_cpu = If(second, c1, linear_cpu)
+prove('lazy choice: serial commit, hit counter and timestamp', [],
+      Or(second != needs_choice(linear_time, t1), commit_cpu != ref_c, commit_t != ref_t))
+prove('lazy choice: refreshed bucket is not overwritten on reacquire',
+      [cold, t2 != zero, UGE(t2, t1)], Or(second, commit_cpu != other_cpu))
+
+# Every index in the immutable RPF decision array has been populated before
+# attaching. bits encodes the route kind and its input interface comparison.
+mode, kind, incoming, source_if = Ints('mode kind incoming source_if')
+exists, local = Bool('exists'), Bool('local')
+usable = And(exists, kind != 2, kind != 4)
+bits = If(usable, If(incoming == source_if, 3, 1), 0)
+table = [Or(mode == 0, And(mode == 1, bool(i & 1)),
+            And(mode == 2, (i & 3) == 3)) for i in range(4)]
+check = Or(*[And(bits == i, table[i]) for i in range(4)])
+prove('RPF skip preserves strict, loose and off', [mode >= 0, mode <= 2],
+      Or(local, check) != Or(local, mode == 0, check))
+
+# One immutable routing snapshot per packet. Dynamic policy is only needed
+# for admission (including onlink) or the forward direction without a fixed
+# gateway. Replies consult the main table for the pre-NAT destination.
+reply, unchanged, fixed, tun, admit, layers = [Bool(x) for x in
+    ('reply', 'unchanged', 'fixed', 'tun', 'admit', 'layers')]
+main, chosen_path, original_peer, gateway = BitVecs(
+    'main chosen_path original_peer gateway', 128)
+policy_path = If(layers, chosen_path, main)
+peer = If(unchanged, main, original_peer)
+eager = If(tun, 0, If(fixed, gateway, If(reply, peer, policy_path)))
+late = And(Not(admit), Not(reply), Not(tun), Not(fixed), layers)
+path = If(Or(And(admit, layers), late), chosen_path, main)
+lazy = If(tun, 0, If(fixed, gateway, If(reply, If(unchanged, path, original_peer), path)))
+prove('deferred policy and same-packet main path preserve next hop',
+      [Not(And(admit, reply))], Or(lazy != eager, And(admit, path != policy_path)))
+
+# The two clearing ranges cover the entire private scratch record except cfg.
+# Check any 8-byte aligned layout satisfying begin()'s compile-time guards.
+pos, stale, config_byte = Ints('pos stale config_byte')
+start, end, size = Ints('cfg_start cfg_end packet_size')
+cfg = And(pos >= start, pos < end)
+cleared = If(Or(pos/8 < start/8, pos/8 >= end/8), 0, stale)
+prove('scratch after complete config copy has no stale bytes',
+      [pos >= 0, pos < size, start >= 0, start < end, end <= size,
+       start % 8 == 0, end % 8 == 0, size % 8 == 0],
+      If(cfg, config_byte, cleared) != If(cfg, config_byte, 0))
+
+# An event/overflow never applies a partial delta. In the absence of
+# notifications, retries and periodic checks still force a full rescan.
+listening, retry, event, overflow, valid = [Bool(k) for k in
+    ('listening', 'retry', 'event', 'overflow', 'valid')]
+age, active, staged = Ints('age active staged')
+due = Or(Not(listening), retry, age >= 30000)
+rescan = Or(due, And(listening, Or(event, overflow)))
+after = If(And(rescan, valid), staged, active)
+prove('resync on event, overflow, retry, fallback or deadline', [],
+      Or(And(Not(rescan), Or(event, overflow, retry, Not(listening), age >= 30000)),
+         And(Not(valid), after != active)))

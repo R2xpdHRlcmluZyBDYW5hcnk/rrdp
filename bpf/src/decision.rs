@@ -11,6 +11,22 @@ macro_rules! verus {
 
 #[cfg(any(feature = "fast", verus_keep_ghost))]
 verus! {
+    pub fn check_source(local:bool,mode:u32) -> (check:bool)
+        ensures check == (!local && mode != 0),
+    {
+        !local && mode != 0
+    }
+    pub fn needs_policy(resolved:bool,reply:bool,tun:bool,fixed:bool,layers:u32) -> (need:bool)
+        ensures need == (!resolved && !reply && !tun && !fixed && layers != 0),
+    {
+        !resolved && !reply && !tun && !fixed && layers != 0
+    }
+    pub fn reuse_main(reply:bool,same_destination:bool) -> (reuse:bool)
+        ensures reuse == (reply && same_destination),
+    {
+        reply && same_destination
+    }
+
     pub fn output(action:u32,local:bool,original:u32,known:bool,route:u32) -> (id:u32)
         ensures (action == 64 || id == action)
             && (action != 64 || !local || id == original)

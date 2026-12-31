@@ -168,7 +168,11 @@ fn monitor(cfg: &Config, mode: &str) -> Result<()> {
         last = links;
         prev = current;
         n = n.wrapping_add(1);
-        sleep(cfg.delay());
+        if let Some(state) = routing.as_mut() {
+            state.wait(&cfg.routing, cfg.delay())?;
+        } else {
+            sleep(cfg.delay());
+        }
         current = Sample::read(!dev.irqs.is_empty())?;
     }
 }
