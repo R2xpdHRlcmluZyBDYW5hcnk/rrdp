@@ -1,0 +1,146 @@
+name: Linux packages
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['release/**']
+
+permissions:
+  contents: read
+
+jobs:
+  packages:
+    runs-on: ubuntu-24.04
+    container: debian:13
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      CARGO_HOME: /opt/cargo
+      RUSTUP_HOME: /opt/rustup
+      BPF_TOOLCHAIN: nightly-2026-12-30
+      ROUTER_BPF_DIR: /opt/ebpf
+      DPDK_ARM64_PC: /opt/arm64/usr/lib/pkgconfig
+      DPDK_AMD64_PC: /opt/amd64/usr/lib/pkgconfig
+
+    steps:
+      - name: Install build tools and target libraries
+        run: |
+          dpkg --add-architecture arm64
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git file xz-utils zstd build-essential \
+            g++-aarch64-linux-gnu libc6-dev-arm64-cross libbpf-dev libbpf-dev:arm64 \
+            libnuma-dev libnuma-dev:arm64 pkg-config meson ninja-build \
+            python3-pyelftools python3-z3 rpm cpio dpkg-dev
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust and bpf-linker
+        working-directory: /opt
+        run: |
+          curl -fsSL --retry 4 -o rustup-init https://static.rust-lang.org/rustup/archive/1.28.2/x86_64-unknown-linux-gnu/rustup-init
+          echo '20a06e644b0d9bd2fbdbfd52d42540bdde820ea7df86e92e533c073da0cdd43c  rustup-init' | sha256sum -c -
+          chmod +x rustup-init
+          ./rustup-init -y --no-modify-path --profile minimal --default-toolchain 1.100.1
+          export PATH="$CARGO_HOME/bin:$PATH"
+          echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+          rustup target add aarch64-unknown-linux-gnu aarch64-unknown-linux-musl x86_64-unknown-linux-musl
+          rustup toolchain install "$BPF_TOOLCHAIN" --profile minimal --component rust-src
+          curl -fsSL --retry 4 -o linker.tar.zst https://github.com/aya-rs/bpf-linker/releases/download/v0.13.0/bpf-linker-x86_64-unknown-linux-musl.tar.zst
+          echo '0e9b2b30f68898177f1cb6f0ecbfa909a82479473a49a0ef66529fd088e3e410  linker.tar.zst' | sha256sum -c -
+          tar --zstd -xf linker.tar.zst
+          install -m755 "$(find . -type f -name bpf-linker -print -quit)" "$CARGO_HOME/bin/bpf-linker"
+          bpf-linker --version
+
+      - name: Build static DPDK 26.11 for both targets
+        working-directory: /opt
+        run: |
+          curl -fsSL --retry 4 -o dpdk.tar.xz https://fast.dpdk.org/rel/dpdk-26.11.tar.xz
+          echo '392b7be5d830ecd6842ce12f5dbd530f8211c20efebc65e7992dfe15ee32ed33  dpdk.tar.xz' | sha256sum -c -
+          tar -xf dpdk.tar.xz
+          cd dpdk-26.11
+          sed -e "s/'ccache', //g" -e 's/aarch64-linux-gnu-pkg-config/pkg-config/g' \
+            -e '/^pcap-config/d' config/arm/arm64_armv8_linux_gcc > /opt/arm64.ini
+          for arch in amd64 arm64; do
+            args=()
+            if [[ $arch == arm64 ]]; then
+              args+=(--cross-file=/opt/arm64.ini)
+              export PKG_CONFIG_LIBDIR=/usr/lib/aarch64-linux-gnu/pkgconfig
+            fi
+            meson setup "build-$arch" "${args[@]}" --prefix=/usr --libdir=lib \
+              -Ddrivers_install_subdir=rrdp/pmds -Dplatform=generic -Ddefault_library=static \
+              -Dbuildtype=release -Ddisable_apps='*' -Dtests=false -Dexamples='' \
+              -Dmax_lcores=128 -Dmax_numa_nodes=1 \
+              -Denable_drivers=net/r8169,net/tap,net/af_packet,net/ring,net/null,mempool/ring,bus/pci,bus/vdev \
+              -Denable_libs=ethdev,net,gso,mbuf,mempool,kvargs,eal,ring,hash,rcu,timer,pci,cmdline,telemetry,metrics
+            DESTDIR="/opt/$arch" ninja -C "build-$arch" install > "/opt/$arch.log" || { tail -100 "/opt/$arch.log"; exit 1; }
+            sed -i "s|^prefix=/usr$|prefix=/opt/$arch/usr|" "/opt/$arch"/usr/lib/pkgconfig/libdpdk*.pc
+          done
+
+      - name: Compile eBPF and test policies
+        run: |
+          bash build-bpf.sh "$ROUTER_BPF_DIR"
+          bash tests/unit-order.sh
+          python3 tests/prove.py
+          python3 tests/prove-dpdk.py
+          PKG_CONFIG_PATH="$DPDK_AMD64_PC" cargo test --locked --features dpdk
+          for relay in ipv4-relay ipv6-relay; do
+            cargo test --locked --manifest-path "components/$relay/Cargo.toml"
+          done
+
+      - name: Compile and package both architectures
+        run: |
+          bash build-release.sh
+          bin=target/x86_64-unknown-linux-gnu/release/rrdp
+          "$bin" check rrdp.toml
+          cat rrdp.toml examples/one-way.toml > /tmp/one-way.toml
+          "$bin" check /tmp/one-way.toml
+          if [[ -f examples/rrdp-full.toml ]]; then
+            "$bin" check examples/rrdp-full.toml
+          fi
+          bash package.sh
+          bash build-relays.sh
+
+      - name: Verify package contents
+        run: |
+          (cd dist && sha256sum -c SHA256SUMS && sha256sum -c RELAY-SHA256SUMS)
+          shopt -s nullglob
+          files=(dist/*.{rpm,deb})
+          test "${#files[@]}" -eq 12
+          for file in "${files[@]}"; do
+            root=$(mktemp -d)
+            case $file in
+              *.deb) dpkg-deb -x "$file" "$root" ;;
+              *.rpm) rpm2cpio "$file" | (cd "$root" && cpio -id --quiet) ;;
+            esac
+            name=$(basename "$file" | sed -E 's/[-_][0-9].*$//')
+            test -x "$root/usr/sbin/$name"
+            unit="$root/usr/lib/systemd/system/$name.service"
+            if [[ $name == rrdp ]]; then
+              cmp rrdp.service "$unit"
+              cmp rrdp.toml "$root/etc/rrdp/config.toml"
+              cmp packaging/rrdp.cil "$root/usr/share/selinux/packages/rrdp.cil"
+              for doc in README*.md LICENSE doc/*.md examples/*.{toml,conf}; do
+                cmp "$doc" "$root/usr/share/doc/rrdp/$doc"
+              done
+            else
+              cmp "components/$name/$name.service" "$unit"
+              cmp "components/$name/config.json.example" "$root/etc/$name/config.json"
+            fi
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-packages
+          path: |
+            dist/*.deb
+            dist/*.rpm
+            dist/*SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
