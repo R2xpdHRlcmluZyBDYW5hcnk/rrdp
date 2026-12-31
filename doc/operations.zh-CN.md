@@ -4,7 +4,7 @@
 
 ## 安装准备
 
-发行包面向支持 BPF、TCX、bpffs 和 cgroup v2 的 Linux 6.12 及以上版本。处理器须为 ARM64 或支持 x86-64-v3。先对照 `SHA256SUMS` 校验安装包。在 ARM64 上可用 `apt install ./rrdp_0.3.2-1_arm64.deb` 或 `dnf install ./rrdp-0.3.2-1.arm64.rpm` 安装。首次安装后需要手动启用服务。升级保留已修改的配置，不会自动重启旧进程。
+发行包面向支持 BPF、TCX、bpffs 和 cgroup v2 的 Linux 6.12 及以上版本。处理器须为 ARM64 或支持 x86-64-v3。先对照 `SHA256SUMS` 校验安装包。在 ARM64 上可用 `apt install ./rrdp_0.3.3-1_arm64.deb` 或 `dnf install ./rrdp-0.3.3-1.arm64.rpm` 安装。首次安装后需要手动启用服务。升级保留已修改的配置，不会自动重启旧进程。
 
 主服务使用专用账户 `rrdp` 和 `NoNewPrivileges=yes`，保留网络、BPF、性能监测及访问 IRQ 文件所需的 Linux capabilities。安装时创建账户、`/etc/rrdp` 和 `/var/lib/rrdp`。配置文件属主和属组为 `root:rrdp`，权限为 `0640`。已有 GeoIP 数据库需要允许服务账户读取。随包文档和样例位于 `/usr/share/doc/rrdp`。
 
@@ -24,7 +24,7 @@ rrdp plan /etc/rrdp/config.toml
 
 `forwarding = "kernel"` 时，Linux 直接管理物理接口，TCX 程序负责路由，可以通过 XDP 或 RPS 分配收包处理。旧配置省略 `forwarding` 时也会选择此模式。
 
-`forwarding = "dpdk"` 时，物理口收发以太网帧，Linux 使用两个以逻辑 LAN 和 WAN 命名的 TAP 虚拟网卡。满足条件的普通单播流量由 DPDK 直接转发。本机流量、虚拟出口、分片、控制协议和邻居未解析等情况经 TAP 和 TCX 处理，共享策略及连接状态。此路径不使用 AF_XDP。每个方向的发送队列由单一线程负责。至少有两个可用 CPU 时，Linux 在允许的 CPU 中调度两个工作线程。连续 32 轮空闲后，AF_PACKET 最长等待收包事件 5 毫秒。PCI 模式或没有可用事件源时短暂休眠。饱和流量下仍可能占满两个核。
+`forwarding = "dpdk"` 时，物理口收发以太网帧，Linux 使用两个以逻辑 LAN 和 WAN 命名的 TAP 虚拟网卡。满足条件的普通单播流量由 DPDK 直接转发。本机流量、虚拟出口、分片、控制协议和邻居未解析等情况经 TAP 和 TCX 处理，共享策略及连接状态。此路径不使用 AF_XDP。每个方向的发送队列由单一线程负责。至少有两个可用 CPU 时，Linux 在允许的 CPU 中调度两个工作线程。AF_PACKET 通常在连续 32 轮空闲后等待收包事件，最长等待 5 毫秒。流量密集且有可用事件源时，工作线程每 32 个空轮次检查一次时间。距上次收包不足 250 微秒时可继续轮询，减少睡眠和唤醒。持续小包流量可能增加 CPU 占用。中断 2 毫秒后，下一轮收包从冷状态开始。PCI 模式或没有可用事件源时短暂休眠。饱和流量下仍可能占满两个核。
 
 ## DPDK 端口准备
 

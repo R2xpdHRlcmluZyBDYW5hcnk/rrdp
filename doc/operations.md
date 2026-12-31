@@ -4,7 +4,7 @@
 
 ## Before installation
 
-The packages target Linux 6.12 or newer with BPF, TCX, bpffs and cgroup v2. The CPU must support ARM64 or x86-64-v3. Install the matching package with `apt install ./rrdp_0.3.2-1_arm64.deb` or `dnf install ./rrdp-0.3.2-1.arm64.rpm` on ARM64. Verify the checksum against `SHA256SUMS` first. A new installation leaves activation to the administrator. Upgrades preserve edited configuration and do not automatically restart the old daemon.
+The packages target Linux 6.12 or newer with BPF, TCX, bpffs and cgroup v2. The CPU must support ARM64 or x86-64-v3. Install the matching package with `apt install ./rrdp_0.3.3-1_arm64.deb` or `dnf install ./rrdp-0.3.3-1.arm64.rpm` on ARM64. Verify the checksum against `SHA256SUMS` first. A new installation leaves activation to the administrator. Upgrades preserve edited configuration and do not automatically restart the old daemon.
 
 The service runs as `rrdp` with `NoNewPrivileges=yes` and capabilities for networking, BPF, performance monitoring and access to IRQ files. The installer creates the account, `/etc/rrdp` and `/var/lib/rrdp`. Keep configuration files owned by `root:rrdp` with mode `0640`. Check the service can read any existing GeoIP database. Packaged examples and guides are in `/usr/share/doc/rrdp`.
 
@@ -24,7 +24,7 @@ rrdp plan /etc/rrdp/config.toml
 
 With `forwarding = "kernel"` Linux keeps the physical interfaces. TCX programs handle routing. XDP or RPS can spread receive processing. Older files without a `forwarding` key select this mode.
 
-With `forwarding = "dpdk"` the physical ports carry frames and Linux sees two TAP devices named after the logical LAN and WAN. Ordinary eligible unicast traffic crosses the two DPDK ports directly. Host traffic, virtual exits, fragments, control protocols and unresolved neighbors use TAP and TCX with shared policy and connection state. AF_XDP is unused. Each direction has one TX owner. With at least two eligible CPUs, Linux schedules two workers across the allowed pool. After 32 idle iterations, AF_PACKET waits for events for up to 5 ms. PCI and unavailable event sources use a short sleep. Saturated traffic can still keep both workers busy.
+With `forwarding = "dpdk"` the physical ports carry frames and Linux sees two TAP devices named after the logical LAN and WAN. Ordinary eligible unicast traffic crosses the two DPDK ports directly. Host traffic, virtual exits, fragments, control protocols and unresolved neighbors use TAP and TCX with shared policy and connection state. AF_XDP is unused. Each direction has one TX owner. With at least two eligible CPUs, Linux schedules two workers across the allowed pool. AF_PACKET normally waits up to 5 ms for events after 32 empty rounds. During dense traffic with event sources available, workers check the clock every 32 empty rounds and can keep polling for another batch if less than 250 microseconds have passed since the last productive round. This reduces wakeups and can increase CPU use under sustained small-packet traffic. A gap of 2 ms resets activity on the next productive round. PCI and unavailable event sources use a short sleep. Saturated traffic can still keep both workers busy.
 
 ## Preparing DPDK ports
 

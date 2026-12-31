@@ -84,6 +84,27 @@ for op, x, y in (("wire RX", a, b), ("wire TX", 1-a, 1-b),
 prove("complete egress ownership", sides + [q >= 0, q < 2],
       And(q != 1-a, q != 1-b))
 
+# Assume a monotonic clock and a running worker. Each nonempty round
+# replenishes once. An empty round never moves the last-work timestamp.
+credit, gap, age, empty = Ints("credit gap age empty")
+has_fds, work = Bools("has_fds work")
+activity = [0 <= credit, credit <= 2_000_000, gap >= 0, age >= 0,
+            empty >= 0, empty <= 32, Or(has_fds, credit == 0)]
+drained = If(gap >= credit, 0, credit - gap)
+earned = If(drained >= 1_750_000, 2_000_000, drained + 250_000)
+balance = If(And(work, has_fds), earned, credit)
+hot = And(credit >= 1_000_000, age < 250_000)
+wait = And(Not(work), empty >= 31, Not(hot))
+prove("activity stays bounded", activity, Or(balance < 0, balance > 2_000_000))
+prove("cold start after two milliseconds", activity + [work, gap >= 2_000_000],
+      balance > 250_000)
+prove("sparse work cannot warm a cold worker", activity +
+      [credit < 1_000_000, work, gap >= 250_000], balance >= 1_000_000)
+prove("empty polls cannot earn credit", activity + [Not(work)], balance != credit)
+prove("the next idle checkpoint waits after expiry or without event sources",
+      activity + [Not(work), empty >= 31, Or(age >= 250_000, Not(has_fds))], Not(wait))
+prove("productive workers never wait", activity + [work], wait)
+
 # Assume the PMD accepts a prefix each time and reports its true length.
 n, i, j, sent = Ints("n i j sent")
 bounds = [0 <= n, n <= 32, 0 <= sent, sent <= n, 0 <= j, j <= n-sent,

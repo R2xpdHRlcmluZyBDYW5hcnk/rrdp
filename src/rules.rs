@@ -26,6 +26,21 @@ verus! {
     {
         if work {0} else if previous >= 31 {32} else {previous + 1}
     }
+
+    // Each productive round adds 250 us, elapsed time drains the balance.
+    // Sustained activity above 4,000 productive rounds/s earns extra polls.
+    pub fn poll_credit(previous:u64,gap:u64) -> (out:u64)
+        ensures out >= 250_000 && out <= 2_000_000
+            && (gap < previous || out == 250_000)
+            && ((out >= 1_000_000) == (previous as int >= gap as int + 750_000))
+            && (previous <= gap || previous as int >= gap as int + 1_750_000
+                || out as int == previous as int - gap as int + 250_000)
+            && ((out == 2_000_000) == (previous as int >= gap as int + 1_750_000)),
+    {
+        if gap >= previous {250_000}
+        else if previous - gap >= 1_750_000 {2_000_000}
+        else {previous - gap + 250_000}
+    }
 }
 
 verus! {
