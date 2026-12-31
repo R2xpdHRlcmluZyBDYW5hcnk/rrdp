@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Routing {
     pub enabled: bool,
@@ -51,7 +51,7 @@ pub struct Routing {
 
     pub outputs: BTreeMap<String, Output>,
 }
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Output {
     pub interface: String,
@@ -267,14 +267,14 @@ mod notify;
 mod updates;
 pub use updates::fetch;
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Firewall {
     pub default: String,
     pub strict: bool,
     pub rules: Vec<crate::endpoint::Rule>,
 }
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Conntrack {
     pub sessions: u32,
@@ -294,13 +294,13 @@ pub struct Conntrack {
     pub nat_port_max: u16,
     pub nat_attempts: u32,
 }
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct MssLimits {
     pub ipv4: u16,
     pub ipv6: u16,
 }
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Pmtu {
     pub adjust_mss: BTreeMap<String, MssLimits>,
@@ -687,6 +687,11 @@ pub fn plan(r: &Routing) -> Result<String> {
         r.conntrack.sessions
     ))
 }
+pub fn check_cache(r: &Routing) -> Result<()> {
+    updates::load(r).context("prepare GeoIP cache with rrdp fetch before restarting")?;
+    Ok(())
+}
+
 pub struct Runtime {
     events: Option<std::os::fd::OwnedFd>,
     scanned: Instant,
@@ -733,6 +738,30 @@ impl Runtime {
             geo,
         })
     }
+    pub fn reload(&mut self, live: &Routing, next: &Routing) -> Result<()> {
+        // Avoid replacing links, renumbering ports or resetting sessions. A
+        // topology event is reconciled by the normal network event loop.
+        let snap = snapshot(next, Some(&self.snapshot))?;
+        ensure!(
+            !self.fast.retry_links
+                && snap.devices == self.snapshot.devices
+                && snap.ports == self.snapshot.ports,
+            "network interfaces changed, retry reload"
+        );
+        let geo = (live.categories() != next.categories())
+            .then(|| updates::State::new(next))
+            .transpose()?;
+        let db = geo.as_ref().unwrap_or(&self.geo).database();
+        let staged = self.fast.prepare(next, &snap, db)?;
+        self.fast.publish(staged, Ok(()))?;
+        if let Some(geo) = geo {
+            self.geo = geo;
+        }
+        self.snapshot = snap;
+        self.scanned = Instant::now();
+        self.pending_base = None;
+        Ok(())
+    }
     fn refresh(&mut self, r: &Routing) -> Result<()> {
         let now = snapshot(r, Some(&self.snapshot))?;
         self.scanned = Instant::now();
@@ -776,7 +805,12 @@ impl Runtime {
         Ok(())
     }
 
-    pub fn wait(&mut self, r: &Routing, interval: Duration) -> Result<()> {
+    pub fn wait(
+        &mut self,
+        r: &Routing,
+        interval: Duration,
+        reload: Option<&crate::reload::Server>,
+    ) -> Result<()> {
         let start = Instant::now();
         loop {
             let left = interval.saturating_sub(start.elapsed());
@@ -784,10 +818,14 @@ impl Runtime {
                 return Ok(());
             }
             let Some(fd) = &self.events else {
-                std::thread::sleep(left);
+                if let Some(server) = reload {
+                    server.wait(left);
+                } else {
+                    std::thread::sleep(left);
+                }
                 return Ok(());
             };
-            let event = match notify::ready(fd, left) {
+            let event = match notify::ready(fd, left, reload) {
                 Ok(false) => return Ok(()),
                 Err(nix::errno::Errno::EINTR) => continue,
                 Err(e) => Err(e),

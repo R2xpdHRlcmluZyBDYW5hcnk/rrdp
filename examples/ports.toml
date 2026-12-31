@@ -1,0 +1,8 @@
+# AF_PACKET with two r8169 interfaces. Array order is LAN, then WAN.
+# Replace both MAC addresses and both PCI addresses before use.
+backend = "af_packet"
+wire = ["rrlan", "rrwan"]
+mac = ["02:00:00:00:01:01", "02:00:00:00:02:01"]
+
+# Optional. Omit this key if the physical ports are already isolated and named.
+prepare_pci = ["0000:01:00.0", "0000:02:00.0"]

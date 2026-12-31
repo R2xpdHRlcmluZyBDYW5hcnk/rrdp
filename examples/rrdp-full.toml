@@ -1,0 +1,142 @@
+# Reference configuration for two Ethernet ports and one optional tunnel.
+# eth1 is LAN. eth0 is WAN. tun0 carries selected traffic when available.
+# Replace interface names, addresses and the sample policy before deployment.
+# This example uses GeoIP and a default-deny firewall. It is not the installer template.
+forwarding = "dpdk"
+
+[monitor]
+log_level = "info"
+cpus = "auto"
+interval_ms = 3000
+report_samples = 10
+
+[irq]
+enabled = true
+interfaces = ["eth0", "eth1"]
+busy_percent = 50
+gap_points = 20
+consecutive = 2
+cooldown_ms = 60000
+verify_attempts = 10
+verify_interval_ms = 25
+
+# Kernel forwarding only. rps_adaptive applies in RPS mode.
+# XDP uses slack_points, choices, queue_size, slots, idle_ms and key.
+[flow]
+enabled = true
+interfaces = ["eth0", "eth1"]
+mode = "rps"
+rps_adaptive = true
+rps_cooldown_ms = 30000
+slack_points = 20
+choices = 256
+queue_size = 2048
+slots = 262144
+idle_ms = 0
+key = "five_tuple"
+
+[routing]
+enabled = true
+lan = "eth1"
+wan = "eth0"
+local_output = true
+auto_interfaces = true
+import_policy = true
+masquerade4_from = ["br-*"]
+masquerade6_from = []
+reverse_path = "off"
+forward_ipv4 = false
+forward_ipv6 = false
+
+geoip_file = "/var/lib/rrdp/geoip.dat"
+update = true
+interval_seconds = 86400
+retry_seconds = 1800
+timeout_seconds = 120
+max_bytes = 67108864
+url = "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.dat"
+checksum_url = "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.dat.sha256sum"
+
+# The first matching rule selects the output. The example service, process,
+# UID and bit mask are independent matches for locally originated traffic.
+default_output = "direct"
+rules = [
+    {local=true, service="example.service", output="direct"},
+    {local=true, process="example", output="direct"},
+    {local=true, uid=1000, output="direct"},
+    {local=true, mark=256, output="direct"},
+    {interface="eth1", source="192.0.2.0/24:1024-65535", destination="198.51.100.10:443", protocol="tcp", output="tunnel"},
+    {interface="eth1", destination="[2001:db8:2::10]:443", protocol="udp", output="block"},
+    {onlink=true, output="direct"},
+    {protocol="udp", dscp=4, not_destination_port="8000-8010", output="tunnel"},
+    {geoip="geoip:private", output="direct"},
+]
+
+[routing.outputs.uplink]
+id = 1
+interface = "eth0"
+gateway4 = ""
+gateway6 = ""
+masquerade4 = true
+masquerade6 = false
+
+[routing.outputs.tunnel]
+id = 2
+interface = "tun0"
+gateway4 = ""
+gateway6 = ""
+masquerade4 = false
+masquerade6 = false
+
+[routing.firewall]
+default = "drop"
+strict = true
+rules = [
+    {interface="eth1", output="allow"},
+    {interface="eth0", host_input=true, early=true, protocol="udp", source="0.0.0.0/0:67", destination="*:67-68", output="allow"},
+    {interface="eth0", host_input=true, early=true, protocol="udp", source="[::/0]:547", destination="*:546-547", output="allow"},
+    {interface="eth0", host_input=true, early=true, protocol="icmpv6", icmp_type=130, hop_limit=1, output="allow"},
+    {interface="eth0", host_input=true, early=true, protocol="icmpv6", icmp_type=133, hop_limit=255, output="allow"},
+    {interface="eth0", host_input=true, early=true, protocol="icmpv6", icmp_type=134, source="fe80::/10", hop_limit=255, output="allow"},
+    {interface="eth0", host_input=true, early=true, protocol="icmpv6", icmp_type=135, hop_limit=255, output="allow"},
+    {interface="eth0", host_input=true, early=true, protocol="icmpv6", icmp_type=136, hop_limit=255, output="allow"},
+]
+
+[routing.pmtu]
+enabled = true
+discover = true
+maximum_ipv4 = 1500
+maximum_ipv6 = 1500
+minimum_ipv4 = 576
+minimum_ipv6 = 1280
+cache_seconds = 600
+paths = 16384
+adjust_mss = { tun0 = { ipv4 = 1360, ipv6 = 1340 } }
+local_max_mss = { ipv4 = 0, ipv6 = 0 }
+
+[routing.conntrack]
+sessions = 65536
+prefixes = 131072
+fragments = 4096
+fragment_seconds = 15
+handshake_seconds = 60
+established_seconds = 432000
+closing_seconds = 120
+udp_seconds = 30
+udp_stream_seconds = 120
+udp_stream_after_seconds = 2
+icmp_seconds = 30
+icmpv6_seconds = 30
+other_seconds = 60
+nat_port_min = 61000
+nat_port_max = 65535
+nat_attempts = 16
+
+# The listener can start with neither relay connected.
+[routing.relay_io]
+probe_timeout_ms = 250
+enabled = true
+socket = "rrdp.control"
+socket_context = ""
+ipv4_service = "ipv4-relay.service"
+ipv6_service = "ipv6-relay.service"

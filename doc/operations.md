@@ -1,0 +1,59 @@
+# Deployment and maintenance
+
+[rrdp](../README.md) | [简体中文](operations.zh-CN.md) | [Configuration reference](README.md)
+
+## Before installation
+
+The packages target Linux 6.12 or newer with BPF, TCX, bpffs and cgroup v2. The CPU must support ARM64 or x86-64-v3. Install the matching package with `apt install ./rrdp_0.3.2-1_arm64.deb` or `dnf install ./rrdp-0.3.2-1.arm64.rpm` on ARM64. Verify the checksum against `SHA256SUMS` first. A new installation leaves activation to the administrator. Upgrades preserve edited configuration and do not automatically restart the old daemon.
+
+The service runs as `rrdp` with `NoNewPrivileges=yes` and capabilities for networking, BPF, performance monitoring and access to IRQ files. The installer creates the account, `/etc/rrdp` and `/var/lib/rrdp`. Keep configuration files owned by `root:rrdp` with mode `0640`. Check the service can read any existing GeoIP database. Packaged examples and guides are in `/usr/share/doc/rrdp`.
+
+On SELinux systems the installer uses `semodule` and `restorecon` to load `/usr/share/selinux/packages/rrdp.cil` and label files. The policy targets Debian’s default policy. Check for `rrdp_t` with `ps -eZ` and inspect AVC denials after startup. The package ships without a permissive exception. The default relay socket context is empty.
+
+## Choose a packet path
+
+The packaged [main template](../rrdp.toml) selects DPDK and allows new connections on both sides. Before exposing a WAN, review the [firewall example](../examples/one-way.toml). Edit interface names in the main file and in each rule. If GeoIP rules are present, populate the cache while DNS and Internet access work.
+
+```sh
+rrdp check /etc/rrdp/config.toml
+rrdp fetch /etc/rrdp/config.toml
+rrdp plan /etc/rrdp/config.toml
+```
+
+`check` validates main configuration syntax and policy. `fetch` downloads and validates the GeoIP data. `plan` reads the current topology and cache. Its interface list may differ before the TAPs exist. `preview` samples the CPU and device state. `probe` also prepares the selected XDP program without attaching it or writing IRQ or RPS settings.
+
+With `forwarding = "kernel"` Linux keeps the physical interfaces. TCX programs handle routing. XDP or RPS can spread receive processing. Older files without a `forwarding` key select this mode.
+
+With `forwarding = "dpdk"` the physical ports carry frames and Linux sees two TAP devices named after the logical LAN and WAN. Ordinary eligible unicast traffic crosses the two DPDK ports directly. Host traffic, virtual exits, fragments, control protocols and unresolved neighbors use TAP and TCX with shared policy and connection state. AF_XDP is unused. Each direction has one TX owner. With at least two eligible CPUs, Linux schedules two workers across the allowed pool. After 32 idle iterations, AF_PACKET waits for events for up to 5 ms. PCI and unavailable event sources use a short sleep. Saturated traffic can still keep both workers busy.
+
+## Preparing DPDK ports
+
+Both [AF_PACKET](../examples/ports.toml) and [PCI](../examples/ports-pci.toml) examples use LAN first and WAN second. Copy one to `/etc/rrdp/ports.toml` and replace the example values. Changing port ownership can disconnect SSH. Keep a recovery path and save interface names, MAC addresses, network profiles, routes, offload settings and existing filters before switching.
+
+* **AF_PACKET** keeps r8169. With `prepare_pci` the service waits up to 25 seconds and checks device identity before renaming the two inactive, addressless devices. It installs ingress isolation before bringing the ports up. Previously prepared ports can be reused. Without this field the environment supplies the prepared ports. Each physical port needs MTU 1500, no master, no IP addresses, GRO off, automatic IPv6 address generation disabled and all multicast enabled. WAN also uses promiscuous mode. The sole clsact ingress filter is `matchall skip_hw action drop` to prevent duplicate delivery to Linux.
+* **PCI** expects two RTL8125 devices already bound to `uio_pci_generic`, coherent DMA, physical address mode and huge pages mounted at `/dev/hugepages`. EAL requests 128 MiB. UIO has no DMA isolation. This path is experimental on ARM64. rrdp neither rebinds PCI devices nor requires DKMS.
+
+For AF_PACKET boot preparation, make `tun`, `sch_ingress`, `cls_matchall` and `act_gact` available before startup. NetworkManager should ignore the physical ports and autoconnect the logical LAN and WAN using TAP profiles matched by name and driver `tun`. Set `tun.mode=tap`, `tun.pi=yes`, `tun.multi-queue=yes`, `tun.vnet-hdr=no` and `keep-configuration=no` for the matching devices. Disable autoconnection on superseded Ethernet profiles. Preserve the LAN addresses, WAN DHCP client ID, IPv6 settings and route metrics. DHCP renewal and router advertisements remain the network manager’s responsibility.
+
+## Starting the service
+
+`rrdp.service` runs `rrdp serve /etc/rrdp/config.toml` before `network-pre.target`. Stop conflicting routing services or irqbalance before activation. When early rules exist, the main process installs WAN protection before notifying systemd. Readiness for network configuration can precede forwarding readiness. Use `systemctl enable rrdp.service` for the next boot or `systemctl start rrdp.service` on an already prepared system. Check `journalctl -u rrdp.service -b`, addresses, DHCP leases, default routes, DNS and both IP families. DPDK reports `DPDK ports ready` and later `READY DPDK`.
+
+<a id="changes"></a>
+
+## Applying changes
+
+| Command | Effect |
+| --- | --- |
+| `rrdp reload` or `systemctl reload rrdp.service` | The running process validates the entire file, stages a policy and acknowledges publication. TAPs, workers and connection tables stay in place. A rejected batch leaves the live configuration unchanged. |
+| `rrdp restart` | Checks the installed main file, required GeoIP cache and DPDK port syntax, then submits a full nonblocking restart to systemd. A successful response confirms that the job was queued. PID 1 continues after SSH disconnects. |
+
+Reload supports `routing.rules`, `routing.default_output`, ordinary rules in an existing firewall, `monitor.log_level` and `monitor.report_samples`. The firewall default can change if there are no early rules. Process names must have been registered at startup. New GeoIP groups must exist in the local database. Changed routing rules affect new connections. An access rule can still deny traffic, including management traffic. Rejection leaves the edited file on disk.
+
+Other changes require a restart. This includes forwarding mode, device identities, port settings, early protection, strict checking, CPU settings, connection limits and relay sockets. A restart can recreate TAPs and invalidate connections. Verify `systemctl status rrdp.service` and the journal after reconnecting. A successful preflight cannot guarantee that devices will be available. Switching back to kernel mode requires restoring physical names, filters and network profiles first. `rrdp restore` restores recorded CPU settings only. Avoid removing pinned protection with `rrdp unguard IFACE` until alternate WAN protection is in place.
+
+## Relays
+
+IPv4 and IPv6 each have their own service and JSON configuration. Install the optional packages if needed. Check `RELAY-SHA256SUMS` and configure each daemon before activation. Standalone mode opens its own sockets. For delegated I/O, enable `routing.relay_io.enabled`, then install the matching [IPv4 override](../examples/relay-io.conf) or [IPv6 override](../examples/relay-io-v6.conf) as `/etc/systemd/system/ipv4-relay.service.d/rrdp.conf` or `/etc/systemd/system/ipv6-relay.service.d/rrdp.conf`. Match the socket name in both the environment and the startup check. Keep `EnvironmentFile=/etc/rrdp/relay.env` for server UID verification. Run `systemctl daemon-reload` after editing units.
+
+`After=rrdp.service` only orders simultaneous startup. Each relay is managed separately. rrdp can start and forward while both are absent. When TAPs are recreated, verify that clients bound to the old interfaces have reconnected. The relay JSON files use the independent services’ own reload commands.

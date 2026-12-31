@@ -127,7 +127,10 @@ impl Engine {
         }
         self.filters_now.clear();
         for i in 0..c.end {
-            let mut r = self.filters.get(i)?.context("filter missing")?;
+            let mut r = self
+                .filters
+                .get(c.bank * 512 + i)?
+                .context("filter missing")?;
             if r.interface != 0 {
                 let expected = self.iface.get(c.bank * 512 + i)?.context("iface missing")?;
                 r.interface = if expected == 0 { u32::MAX } else { expected };

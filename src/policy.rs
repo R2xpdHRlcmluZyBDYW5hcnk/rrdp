@@ -9,7 +9,7 @@ pub type Set = BTreeSet<u32>;
 pub type Busy = BTreeMap<u32, u32>; // basis points
 pub const TEMPLATE: &str = include_str!("../rrdp.toml");
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Debug, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default)]
@@ -26,7 +26,7 @@ pub enum Forwarding {
     #[default]
     Kernel,
 }
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Debug, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Monitor {
     #[serde(default = "default_log_level")]
@@ -35,7 +35,7 @@ pub struct Monitor {
     pub interval_ms: u64,
     pub report_samples: u64,
 }
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Debug, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Irq {
     pub enabled: bool,
@@ -47,7 +47,7 @@ pub struct Irq {
     pub verify_attempts: u32,
     pub verify_interval_ms: u64,
 }
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Debug, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Flow {
     pub enabled: bool,
@@ -64,21 +64,21 @@ pub struct Flow {
     pub slack_points: u32,
     pub key: Key,
 }
-#[derive(Deserialize, Debug, PartialEq)]
+#[derive(Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
     Generic,
     Native,
     Rps,
 }
-#[derive(Deserialize, Debug, PartialEq)]
+#[derive(Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum Key {
     FiveTuple,
     Endpoints,
 }
 
-#[derive(Deserialize, Debug, PartialEq)]
+#[derive(Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum LogLevel {
     Error,

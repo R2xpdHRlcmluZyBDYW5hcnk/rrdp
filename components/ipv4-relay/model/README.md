@@ -100,13 +100,12 @@ addresses. The driver observes the selected LAN or upstream, UDP port,
 message direction, transaction owners, expiry classes and the LAN 1 lease.
 Clock events advance the selected deadline. Cleanup runs separately.
 
-To test the comparison in a scratch copy, remove the
-`packet.kind != Kind::Offer` condition on successful reply cleanup in
-`src/daemon.rs` only. A delivered offer will wrongly consume its request.
+A successful Offer retains the original request so a later reply can
+still match its transaction.
 
 ## Running and interpreting the checks
 
-Run `sh tools/check_model.sh` from the repository root on Linux or WSL
+Run `sh tools/check_model.sh` from `components/ipv4-relay` on Linux or WSL
 with stable Rust, Java 21, curl and sha256sum. The script checks the pinned
 digest of [tla2tools.jar v1.8.0](https://github.com/tlaplus/tlaplus/releases/tag/v1.8.0)
 and uses a temporary directory. For offline use, cache Cargo dependencies
@@ -114,8 +113,8 @@ and set `TLA2TOOLS` to a local copy of the jar. TLC reports a state trace
 and `violation` for a failed obligation. The comparator reports the first
 divergent edge for each input family or a failed fixture assertion.
 
-Maintain the model, input alphabet and projection together. The comparison
-trusts these adapters. It checks representative packet bytes, clock classes
+The comparison assumes that the input alphabet and projection agree
+with the model. It checks representative packet bytes, clock classes
 and selected failures. It does not establish correctness for arbitrary packet
 contents, simultaneous timers, configurations, OS scheduling, kernel state
 or system call failures. Fairness and temporal progress apply to TLA+ only.

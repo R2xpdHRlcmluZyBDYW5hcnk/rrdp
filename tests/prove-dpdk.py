@@ -10,6 +10,25 @@ def prove(title, assumptions, violation):
     print("UNSAT", title)
 
 
+# Each reload is serialized by the service loop. The BPF hash replacement
+# publishes one complete selector, and each DPDK burst holds a read lock.
+# These properties cover addressing and publication, not packet delivery.
+bank, acl, steering, prev_i, index = Ints("bank acl steering prev_i index")
+other = 1 - bank
+valid = [Or(bank == 0, bank == 1), 0 <= acl, acl <= 256,
+         0 <= steering, steering <= 256, 0 <= prev_i, prev_i < 512,
+         0 <= index, index < acl + steering]
+slot = 512 * other + index
+prove("reload writes stay in the inactive filter and interface bank", valid,
+      Or(slot < 0, slot >= 1024, slot == 512 * bank + prev_i))
+parsed, compatible, staged, published = Bools("parsed compatible staged published")
+commit = And(parsed, compatible, staged, published)
+selected = If(commit, other, bank)
+prove("a failed reload preserves the live filter bank", valid + [Not(commit)],
+      selected != bank)
+prove("a successful reload selects the staged filter and interface slot",
+      valid + [commit], selected * 512 + index != slot)
+
 # One logical owner for each side. Linux may schedule each on any CPU.
 a, b, q, cpu_a, cpu_b = Ints("a b q cpu_a cpu_b")
 sides = [a >= 0, a < 2, b >= 0, b < 2, a != b]

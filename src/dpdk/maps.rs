@@ -20,7 +20,10 @@ impl<K: Copy, V: Copy + Default> SharedMap<K, V> {
                 && b::bpf_map__value_size(m) as usize == size_of::<V>()
                 && matches!(
                     b::bpf_map__type(m),
-                    b::BPF_MAP_TYPE_ARRAY | b::BPF_MAP_TYPE_LPM_TRIE | b::BPF_MAP_TYPE_LRU_HASH
+                    b::BPF_MAP_TYPE_HASH
+                        | b::BPF_MAP_TYPE_ARRAY
+                        | b::BPF_MAP_TYPE_LPM_TRIE
+                        | b::BPF_MAP_TYPE_LRU_HASH
                 ),
             "invalid shared map ABI: {name:?}"
         );

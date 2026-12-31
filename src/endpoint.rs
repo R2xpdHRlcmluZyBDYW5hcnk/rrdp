@@ -3,7 +3,7 @@ use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use std::net::IpAddr;
 
-#[derive(Deserialize, Clone, Debug, Default)]
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Rule {
     #[serde(default)]

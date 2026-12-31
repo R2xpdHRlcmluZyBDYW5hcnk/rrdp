@@ -18,9 +18,11 @@ const V6: u32 = 0xdd86;
 const ARP: u32 = 0x0608;
 include!("wire.rs");
 // Linux UAPI types: hash 1, array 2, per-CPU array 6, LRU hash 9, LPM 11.
-map!(rr_cfg, u32, Config, 2, 1);
+// A hash update replaces the whole record under RCU. An in-place array
+// write could expose a new bank with the previous filter bounds.
+map!(rr_cfg, u32, Config, 1, 1);
 map!(rr_ports, u32, Port, 2, 128);
-map!(rr_filters, u32, Filter, 2, 512);
+map!(rr_filters, u32, Filter, 2, 1024);
 map!(rr_tcp, u32, u32, 2, 384);
 map!(rr_udp, u32, u32, 2, 4);
 map!(rr_echo, u32, u32, 2, 8);
@@ -304,7 +306,7 @@ unsafe extern "C" fn decode(s: *mut Skb, p: *mut Packet) -> i32 {
 #[inline(never)]
 unsafe extern "C" fn match_one(p: *const Packet, k: u32) -> i32 {
     let Some(p) = p.as_ref() else { return -1 };
-    let Some(r) = rr_filters.get(&k).as_ref() else {
+    let Some(r) = rr_filters.get(&(p.cfg.bank * 512 + k)).as_ref() else {
         return -1;
     };
     if !matches_fields(p, r)

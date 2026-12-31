@@ -1,4 +1,4 @@
-// Linux IPv6 relay socket bindings adapted under MIT. See LICENSE-RELAY.
+// Linux IPv6 relay socket bindings adapted under MIT. See LICENSE.
 use std::io::{self, IoSlice, IoSliceMut};
 use std::mem::size_of;
 use std::net::{Ipv6Addr, SocketAddrV6};
@@ -229,7 +229,7 @@ use nix::{
 const RELAY_GROUP: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 1, 2);
 const HEADER: usize = 48;
 const LIMIT: usize = HEADER + 65535;
-#[derive(serde::Deserialize, Clone, Debug)]
+#[derive(serde::Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     #[serde(default = "default_probe_timeout")]

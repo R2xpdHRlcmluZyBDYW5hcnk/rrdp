@@ -28,10 +28,24 @@ pub(super) fn subscribe() -> nix::Result<OwnedFd> {
     Ok(fd)
 }
 
-pub(super) fn ready(fd: &OwnedFd, timeout: Duration) -> nix::Result<bool> {
-    let mut fds = [PollFd::new(fd.as_fd(), PollFlags::POLLIN)];
+pub(super) fn ready(
+    fd: &OwnedFd,
+    timeout: Duration,
+    reload: Option<&crate::reload::Server>,
+) -> nix::Result<bool> {
+    let route = PollFd::new(fd.as_fd(), PollFlags::POLLIN);
+    let mut fds = [route.clone(), route];
     let timeout = PollTimeout::try_from(timeout).unwrap_or(PollTimeout::MAX);
-    Ok(poll(&mut fds, timeout)? != 0)
+    if let Some(server) = reload {
+        fds[1] = PollFd::new(server.socket.as_fd(), PollFlags::POLLIN);
+        poll(&mut fds, timeout)?;
+        if fds[1].any() == Some(true) {
+            return Ok(false);
+        }
+    } else {
+        poll(&mut fds[..1], timeout)?;
+    }
+    Ok(fds[0].any() == Some(true))
 }
 
 pub(super) fn drain(fd: &OwnedFd) -> nix::Result<()> {

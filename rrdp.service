@@ -19,6 +19,7 @@ Type=notify
 NotifyAccess=main
 ExecCondition=/bin/sh -c '! /usr/bin/systemctl --quiet is-active router-route.service irqbalance.service router-flow.service router-irq-load.service router-cpu-affinity.service'
 ExecStart=/usr/sbin/rrdp serve /etc/rrdp/config.toml
+ExecReload=/usr/sbin/rrdp reload
 ExecStopPost=/usr/sbin/rrdp restore
 RuntimeDirectory=rrdp
 RuntimeDirectoryMode=0700

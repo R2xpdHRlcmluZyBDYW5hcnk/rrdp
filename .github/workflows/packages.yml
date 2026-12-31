@@ -100,16 +100,13 @@ jobs:
           "$bin" check rrdp.toml
           cat rrdp.toml examples/one-way.toml > /tmp/one-way.toml
           "$bin" check /tmp/one-way.toml
-          if [[ -f examples/rrdp-full.toml ]]; then
-            "$bin" check examples/rrdp-full.toml
-          fi
+          "$bin" check examples/rrdp-full.toml
           bash package.sh
           bash build-relays.sh
 
       - name: Verify package contents
         run: |
           (cd dist && sha256sum -c SHA256SUMS && sha256sum -c RELAY-SHA256SUMS)
-          shopt -s nullglob
           files=(dist/*.{rpm,deb})
           test "${#files[@]}" -eq 12
           for file in "${files[@]}"; do

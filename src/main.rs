@@ -18,6 +18,7 @@ mod fast;
 mod geo;
 mod policy;
 mod relay_io;
+mod reload;
 mod route;
 mod rules;
 mod xdp;
@@ -57,7 +58,7 @@ fn notify_guard() -> Result<()> {
     Ok(())
 }
 
-fn monitor(cfg: &Config, mode: &str) -> Result<()> {
+fn monitor(cfg: &mut Config, mode: &str, reload: Option<&reload::Server>) -> Result<()> {
     kernel()?;
     let service = mode == "serve";
     let mut guard = if service {
@@ -149,6 +150,9 @@ fn monitor(cfg: &Config, mode: &str) -> Result<()> {
         cfg.flow.enabled.then_some(&cfg.flow.mode)
     );
     loop {
+        if let Some(server) = reload {
+            server.poll(cfg, routing.as_mut());
+        }
         if let Some(index) = guard {
             if cfg.routing.index(&cfg.routing.wan)? != index {
                 guard = fast::protect(&cfg.routing)?;
@@ -233,7 +237,9 @@ fn monitor(cfg: &Config, mode: &str) -> Result<()> {
         prev = current;
         n = n.wrapping_add(1);
         if let Some(state) = routing.as_mut() {
-            state.wait(&cfg.routing, cfg.delay())?;
+            state.wait(&cfg.routing, cfg.delay(), reload)?;
+        } else if let Some(server) = reload {
+            server.wait(cfg.delay());
         } else {
             sleep(cfg.delay());
         }
@@ -247,24 +253,23 @@ fn cleanup() -> Result<()> {
 fn main() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.as_slice() {
+        [cmd] if cmd == "reload" => reload::request(),
+        [cmd] if cmd == "restart" => reload::restart(),
         [cmd, path] if cmd == "serve" => {
             kernel()?;
-            let cfg = Config::parse(&fs::read_to_string(path)?)?;
+            let mut cfg = Config::parse(&fs::read_to_string(path)?)?;
             INFO.store(cfg.monitor.log_level == LogLevel::Info, Ordering::Relaxed);
             let _lock = device::lock()?;
             cleanup()?;
+            let server = reload::Server::bind(path, &cfg)?;
             let result = match cfg.forwarding {
-                Forwarding::Kernel => monitor(&cfg, "serve"),
+                Forwarding::Kernel => monitor(&mut cfg, "serve", Some(&server)),
                 #[cfg(feature = "dpdk")]
-                Forwarding::Dpdk => {
-                    let ports = std::path::Path::new(path).with_file_name("ports.toml");
-                    let mut cfg = cfg;
-                    dpdk::run(
-                        &mut cfg,
-                        &fs::read_to_string(ports).context("DPDK requires ports.toml")?,
-                        true,
-                    )
-                }
+                Forwarding::Dpdk => dpdk::run(
+                    &mut cfg,
+                    server.ports.clone().context("missing ports")?,
+                    Some(&server),
+                ),
                 #[cfg(not(feature = "dpdk"))]
                 Forwarding::Dpdk => anyhow::bail!("rebuild with --features dpdk"),
             };
@@ -277,7 +282,8 @@ fn main() -> Result<()> {
             INFO.store(cfg.monitor.log_level == LogLevel::Info, Ordering::Relaxed);
             let _lock = device::lock()?;
             cleanup()?;
-            let result = dpdk::run(&mut cfg, &fs::read_to_string(ports)?, false);
+            let ports = dpdk::ports(&cfg, std::path::Path::new(ports))?;
+            let result = dpdk::run(&mut cfg, ports, None);
             result.and(cleanup())
         }
         [cmd, iface, path] if cmd == "guard" => {
@@ -301,7 +307,7 @@ fn main() -> Result<()> {
                 "plan" | "fetch" | "check" | "preview" | "probe" | "run"
             ) =>
         {
-            let cfg = Config::parse(&fs::read_to_string(path).context("read configuration")?)?;
+            let mut cfg = Config::parse(&fs::read_to_string(path).context("read configuration")?)?;
             INFO.store(
                 cmd != "run" || cfg.monitor.log_level == LogLevel::Info,
                 Ordering::Relaxed,
@@ -318,12 +324,12 @@ fn main() -> Result<()> {
                 return Ok(());
             }
             if cmd != "run" {
-                return monitor(&cfg, cmd);
+                return monitor(&mut cfg, cmd, None);
             }
             let _lock = device::lock()?;
             cleanup()?;
             // systemd also runs restore in ExecStopPost after signals or a crash.
-            let result = monitor(&cfg, cmd);
+            let result = monitor(&mut cfg, cmd, None);
             let recovery = cleanup();
             result.and(recovery)
         }
@@ -333,7 +339,7 @@ fn main() -> Result<()> {
             } else {
                 ""
             };
-            anyhow::bail!("rrdp defaults | restore | plan|fetch|check|preview|probe|run|serve <config.toml>{methods}")
+            anyhow::bail!("rrdp defaults | reload | restart | restore | plan|fetch|check|preview|probe|run|serve <config.toml>{methods}")
         }
     }
 }

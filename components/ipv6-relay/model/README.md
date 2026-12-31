@@ -106,14 +106,12 @@ records interface, port or ICMPv6 protocol, and message type. It also checks
 the synthetic withdrawal's zero-lifetime prefix, and records proxy requests
 for the ND target. The driver makes the chosen timer due in isolation.
 
-To test the comparison in a scratch copy, pass `false` as the second argument
-to `allow_withdrawal` in `router_advertisement` in `src/daemon.rs` only.
-A zero lifetime on one WAN will wrongly schedule a watch while the other
-WAN still has a live lease.
+A zero lifetime on one WAN cannot schedule a withdrawal while the
+other WAN still holds a live lease for the prefix.
 
 ## Running and interpreting the checks
 
-Run `sh tools/check_model.sh` from the repository root on Linux or WSL
+Run `sh tools/check_model.sh` from `components/ipv6-relay` on Linux or WSL
 with stable Rust, Java 21, curl and sha256sum. The script checks the pinned
 digest of [tla2tools.jar v1.8.0](https://github.com/tlaplus/tlaplus/releases/tag/v1.8.0)
 and uses a temporary directory. For offline use, cache Cargo dependencies
@@ -121,8 +119,8 @@ and set `TLA2TOOLS` to a local copy of the jar. TLC reports a state trace
 and `violation` for a failed obligation. The comparator reports the first
 divergent edge for each input family or a failed fixture assertion.
 
-Maintain the model, input alphabet and projection together. The comparison
-trusts these adapters. It checks representative packet bytes, clock classes
+The comparison assumes that the input alphabet and projection agree
+with the model. It checks representative packet bytes, clock classes
 and selected failures. It does not establish correctness for arbitrary packet
 contents, simultaneous timers, configurations, OS scheduling, kernel state
 or system call failures. Fairness and temporal progress apply to TLA+ only.

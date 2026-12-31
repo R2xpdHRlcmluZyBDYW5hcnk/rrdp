@@ -37,7 +37,9 @@ for arch in aarch64 x86_64; do
     install -Dm755 packaging/configure-service "$p/usr/libexec/rrdp/configure-service"
     install -Dm644 rrdp.toml "$p/etc/rrdp/config.toml"
     install -Dm644 rrdp.service "$p/usr/lib/systemd/system/rrdp.service"
-    for f in README.md DPDK.md examples/one-way.toml examples/relay-io.conf LICENSE LICENSE-RELAY rrdp.toml bpf/Cargo.toml bpf/Cargo.lock bpf/src/*.rs; do
+    for f in README.md README.zh-CN.md doc/*.md examples/*.toml examples/*.conf \
+             components/ipv{4,6}-relay/config.json.example LICENSE rrdp.toml \
+             bpf/Cargo.toml bpf/Cargo.lock bpf/src/*.rs; do
         install -Dm644 "$f" "$p/usr/share/doc/rrdp/$f"
     done
     rpmbuild -bb --target "$arch" --define "_topdir $root" \

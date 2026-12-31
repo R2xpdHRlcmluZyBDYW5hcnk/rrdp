@@ -72,6 +72,7 @@ pub struct Fast {
     pub(crate) obj: Object,
     banks: [Bank; 2],
     current: u32,
+    processes: std::collections::BTreeMap<String, u32>,
     config: [u32; 32],
     pub retry_links: bool,
     tc: i32,
@@ -110,7 +111,7 @@ impl Fast {
         }
         let fw = &r.conntrack;
         obj.resize(c"rr_comm", r.all_rules().count().max(1) as u32)?;
-        obj.resize(c"rr_cgroup", 2 * r.all_rules().count().max(1) as u32)?;
+        obj.resize(c"rr_cgroup", 2 * 512)?;
         obj.resize(c"rr_cookies", fw.sessions)?;
         obj.resize(c"rr_host", fw.sessions)?;
         if !guard {
@@ -136,56 +137,20 @@ impl Fast {
             Ok(())
         };
         let names = Map::open(&obj, c"rr_comm")?;
-        let filters = Map::open(&obj, c"rr_filters")?;
         let wan = r.wan_out().id;
-        let mut count = 0;
-        let mut procs = std::collections::BTreeMap::new();
-        for rule in r.all_rules() {
-            let action = if (count as usize) < r.acl().len() {
-                if rule.output == "allow" {
-                    1
-                } else {
-                    2
-                }
-            } else {
-                match rule.output.as_str() {
-                    "block" => 63,
-                    "direct" => 64,
-                    name => r.outputs[name].id,
-                }
-            };
-            let mut row = rule.encode(action)?;
-            if rule.interface.is_some() {
-                row[31] = count + 1;
-            }
-            if let Some(name) = &rule.process {
-                let next = procs.len() as u32 + 1;
-                row[32] = *procs.entry(name).or_insert(next);
-                let mut key = [0u8; 16];
-                key[..name.len()].copy_from_slice(name.as_bytes());
-                names.put(
-                    std::array::from_fn::<u32, 4, _>(|i| {
-                        u32::from_ne_bytes(key[i * 4..i * 4 + 4].try_into().unwrap())
-                    }),
-                    [row[32]],
-                )?;
-            }
-            if let Some(name) = &rule.service {
-                row[33] = r
-                    .all_rules()
-                    .position(|x| x.service.as_ref() == Some(name))
-                    .unwrap() as u32
-                    + 1;
-            }
-            if let Some(set) = &rule.geoip {
-                row[34] = geo
-                    .keys()
-                    .position(|x| x == set)
-                    .context("unknown geo group")? as u32
-                    + 1;
-            }
-            filters.put([count], row)?;
-            count += 1;
+        // Socket cookies keep their original process ID across policy changes.
+        let mut processes = std::collections::BTreeMap::new();
+        for name in r.all_rules().filter_map(|rule| rule.process.as_ref()) {
+            let next = processes.len() as u32 + 1;
+            let id = *processes.entry(name.clone()).or_insert(next);
+            let mut key = [0u8; 16];
+            key[..name.len()].copy_from_slice(name.as_bytes());
+            names.put(
+                std::array::from_fn::<u32, 4, _>(|i| {
+                    u32::from_ne_bytes(key[i * 4..i * 4 + 4].try_into().unwrap())
+                }),
+                [id],
+            )?;
         }
         let transitions = Map::open(&obj, c"rr_tcp")?;
         for k in 0..384 {
@@ -231,10 +196,10 @@ impl Fast {
         let config = [
             0,
             wan,
-            r.outputs.get(&r.default_output).map_or(64, |out| out.id),
-            r.acl().len() as u32,
-            count,
-            u32::from(r.firewall.as_ref().is_none_or(|f| f.default == "allow")),
+            0,
+            0,
+            0,
+            0, // Policy and filter bounds are staged per bank.
             fw.handshake_seconds,
             fw.established_seconds,
             fw.closing_seconds,
@@ -281,6 +246,7 @@ impl Fast {
             obj,
             banks: Default::default(),
             current: 1,
+            processes,
             config,
         };
         this.refresh(r, s, geo)?;
@@ -308,7 +274,54 @@ impl Fast {
         capacity(s, geo, r.conntrack.prefixes)?;
         let next = rules::inactive_bank(self.current);
         let mut config = self.config;
+        let filters = Map::open(&self.obj, c"rr_filters")?;
+        let mut count = 0;
+        for rule in r.all_rules() {
+            let action = if (count as usize) < r.acl().len() {
+                if rule.output == "allow" {
+                    1
+                } else {
+                    2
+                }
+            } else {
+                match rule.output.as_str() {
+                    "block" => 63,
+                    "direct" => 64,
+                    name => r.outputs[name].id,
+                }
+            };
+            let mut row = rule.encode(action)?;
+            if rule.interface.is_some() {
+                row[31] = count + 1;
+            }
+            if let Some(name) = &rule.process {
+                row[32] = *self
+                    .processes
+                    .get(name)
+                    .context("new process name requires rrdp restart")?;
+            }
+            if let Some(name) = &rule.service {
+                row[33] = r
+                    .all_rules()
+                    .position(|x| x.service.as_ref() == Some(name))
+                    .unwrap() as u32
+                    + 1;
+            }
+            if let Some(set) = &rule.geoip {
+                row[34] = geo
+                    .keys()
+                    .position(|x| x == set)
+                    .context("unknown geo group")? as u32
+                    + 1;
+            }
+            filters.put([next * 512 + count], row)?;
+            count += 1;
+        }
         config[0] = next;
+        config[2] = r.outputs.get(&r.default_output).map_or(64, |out| out.id);
+        config[3] = r.acl().len() as u32;
+        config[4] = count;
+        config[5] = u32::from(r.firewall.as_ref().is_none_or(|f| f.default == "allow"));
         config[21] = s.layers.len() as u32;
         let bank = &mut self.banks[next as usize];
         let routes = Map::<6, 6>::open(&self.obj, c"rr_routes")?;

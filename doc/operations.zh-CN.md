@@ -1,0 +1,61 @@
+# 部署与维护
+
+[rrdp](../README.zh-CN.md) | [English](operations.md) | [配置参考](README.zh-CN.md)
+
+## 安装准备
+
+发行包面向支持 BPF、TCX、bpffs 和 cgroup v2 的 Linux 6.12 及以上版本。处理器须为 ARM64 或支持 x86-64-v3。先对照 `SHA256SUMS` 校验安装包。在 ARM64 上可用 `apt install ./rrdp_0.3.2-1_arm64.deb` 或 `dnf install ./rrdp-0.3.2-1.arm64.rpm` 安装。首次安装后需要手动启用服务。升级保留已修改的配置，不会自动重启旧进程。
+
+主服务使用专用账户 `rrdp` 和 `NoNewPrivileges=yes`，保留网络、BPF、性能监测及访问 IRQ 文件所需的 Linux capabilities。安装时创建账户、`/etc/rrdp` 和 `/var/lib/rrdp`。配置文件属主和属组为 `root:rrdp`，权限为 `0640`。已有 GeoIP 数据库需要允许服务账户读取。随包文档和样例位于 `/usr/share/doc/rrdp`。
+
+启用 SELinux 时，安装脚本通过 `semodule` 加载 `/usr/share/selinux/packages/rrdp.cil`，用 `restorecon` 恢复文件标签。模块面向 Debian default 策略。启动后通过 `ps -eZ` 检查进程域 `rrdp_t`，并查看 AVC 拒绝记录。发行包不带 permissive 例外。默认中继套接字上下文为空。
+
+## 选择转发模式
+
+[安装模板](../rrdp.toml) 默认选择 DPDK，允许两端发起新连接。接入外网前请查看[单向防火墙示例](../examples/one-way.toml)，同步修改主配置及规则中的接口名。使用 GeoIP 规则时，需要在 DNS 和互联网可用时准备好缓存。
+
+```sh
+rrdp check /etc/rrdp/config.toml
+rrdp fetch /etc/rrdp/config.toml
+rrdp plan /etc/rrdp/config.toml
+```
+
+`check` 检查主配置语法和策略。`fetch` 下载并校验 GeoIP 数据。`plan` 读取当前拓扑和缓存，创建 TAP 前看到的接口可能与运行时不同。`preview` 采样 CPU 和设备状态。`probe` 还会准备选定的 XDP 程序，不挂载程序，也不写入 IRQ 或 RPS 设置。
+
+`forwarding = "kernel"` 时，Linux 直接管理物理接口，TCX 程序负责路由，可以通过 XDP 或 RPS 分配收包处理。旧配置省略 `forwarding` 时也会选择此模式。
+
+`forwarding = "dpdk"` 时，物理口收发以太网帧，Linux 使用两个以逻辑 LAN 和 WAN 命名的 TAP 虚拟网卡。满足条件的普通单播流量由 DPDK 直接转发。本机流量、虚拟出口、分片、控制协议和邻居未解析等情况经 TAP 和 TCX 处理，共享策略及连接状态。此路径不使用 AF_XDP。每个方向的发送队列由单一线程负责。至少有两个可用 CPU 时，Linux 在允许的 CPU 中调度两个工作线程。连续 32 轮空闲后，AF_PACKET 最长等待收包事件 5 毫秒。PCI 模式或没有可用事件源时短暂休眠。饱和流量下仍可能占满两个核。
+
+## DPDK 端口准备
+
+[AF_PACKET](../examples/ports.toml) 和 [PCI](../examples/ports-pci.toml) 样例都按 LAN、WAN 的顺序排列。选择一份作为 `/etc/rrdp/ports.toml` 并替换示例值。切换网卡归属可能断开 SSH，切换前需准备恢复通道，保存接口名、MAC、网络配置、路由、卸载设置和过滤器。
+
+* **AF_PACKET** 保留 r8169。设置 `prepare_pci` 时，服务最多等待 25 秒，核对设备身份后对未启用且无地址的网卡改名，在启用网口前安装入口隔离。已准备的物理口可以复用。省略此项时需要外部完成准备。物理口 MTU 为 1500，无上层 master 和 IP 地址，关闭 GRO 和 IPv6 自动地址生成，接收全部组播，WAN 额外启用混杂模式。clsact 入口仅安装 `matchall skip_hw action drop`，防止 Linux 重复收到报文。
+* **PCI** 需要两块预先绑定 `uio_pci_generic` 的 RTL8125、DMA 缓存一致性、物理地址模式和挂载于 `/dev/hugepages` 的大页。EAL 请求 128 MiB。UIO 没有 DMA 隔离，ARM64 上此路径仍属实验功能。rrdp 不切换 PCI 驱动，也不依赖 DKMS。
+
+AF_PACKET 开机准备需要提前提供 `tun`、`sch_ingress`、`cls_matchall` 和 `act_gact`。NetworkManager 忽略物理口，按接口名及驱动 `tun` 匹配并自动连接逻辑 LAN 和 WAN。配置 `tun.mode=tap`、`tun.pi=yes`、`tun.multi-queue=yes`、`tun.vnet-hdr=no`，对相应设备设置 `keep-configuration=no`。关闭旧以太网配置的自动连接，保留 LAN 地址、WAN DHCP 客户端标识、IPv6 设置和路由优先级。DHCP 续租及路由通告仍由网络管理器处理。
+
+## 启动服务
+
+`rrdp.service` 在 `network-pre.target` 之前运行 `rrdp serve /etc/rrdp/config.toml`。启动前应停止冲突的路由服务及 irqbalance。存在早期规则时，主进程先安装 WAN 防护，再通知 systemd 可以开始配置网络。此时转发可能尚未就绪。`systemctl enable rrdp.service` 设置下次开机启动，准备完毕后也可用 `systemctl start rrdp.service` 启动。通过 `journalctl -u rrdp.service -b` 查看日志，核对地址、DHCP 租约、默认路由、DNS 及双栈连通性。DPDK 会先报告 `DPDK ports ready`，随后报告 `READY DPDK`。
+
+<a id="changes"></a>
+
+## 配置变更
+
+| 命令 | 生效方式 |
+| --- | --- |
+| `rrdp reload` 或 `systemctl reload rrdp.service` | 当前进程校验整份文件，准备并切换策略，然后返回结果。保留 TAP、工作线程及连接表。任一改动被拒绝时，原运行配置保持不变。 |
+| `rrdp restart` | 检查已安装的主配置、所需 GeoIP 缓存及 DPDK 端口语法，再向 systemd 异步提交完整重启任务。成功返回表示任务已入队。SSH 断开后 PID 1 仍会继续执行。 |
+
+热加载支持 `routing.rules`、`routing.default_output`、现有防火墙中的普通规则、`monitor.log_level` 和 `monitor.report_samples`。没有早期规则时还可以修改防火墙默认动作。进程名须在启动时已登记，新增 GeoIP 分组须在本地数据库中存在。分流变更用于新连接。访问策略仍可能阻断流量，包括管理流量。重载失败时，磁盘文件保留编辑后的内容。
+
+其他改动需要重启，包括转发模式、设备身份、网口、早期防护、严格检查、CPU 设置、连接容量和中继套接字。重启可能重建 TAP 并中断连接。重新连接后使用 `systemctl status rrdp.service` 及日志确认结果。预检无法保证实际网卡一定可用。切回内核模式前需恢复物理口名称、过滤器及网络配置。`rrdp restore` 只恢复已记录的 CPU 设置。使用 `rrdp unguard IFACE` 移除固定防护前应先准备其他 WAN 防护。
+
+<a id="relays"></a>
+
+## 中继服务
+
+IPv4 和 IPv6 中继各有独立服务及 JSON 文件。按需安装相应软件包，对照 `RELAY-SHA256SUMS` 校验，在启用前完成配置。独立模式下各自打开套接字。委托模式需要启用 `routing.relay_io.enabled`，将 [IPv4 覆盖配置](../examples/relay-io.conf) 或 [IPv6 覆盖配置](../examples/relay-io-v6.conf) 分别安装到 `/etc/systemd/system/ipv4-relay.service.d/rrdp.conf` 或 `/etc/systemd/system/ipv6-relay.service.d/rrdp.conf`。环境变量与启动检查中的套接字名须一致。保留 `EnvironmentFile=/etc/rrdp/relay.env` 校验服务端 UID。修改单元后运行 `systemctl daemon-reload`。
+
+`After=rrdp.service` 只约束同时启动时的顺序。两个中继分别管理。即使都未启动，rrdp 也能启动并转发。重建 TAP 后需确认绑定旧接口的客户端已重新连接。中继 JSON 文件由各自服务的重载命令处理。

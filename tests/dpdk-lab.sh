@@ -162,7 +162,9 @@ done
 ip route add default via 10.2.0.2
 ip -6 route add default via 2001:db8:2::2
 if [[ $mode == ebpf ]];then
-    taskset -c "${POOL:-4-7}" "$bin" run /run/test.toml >/run/log 2>&1 &
+    action=run
+    if [[ ${CHECK_RELOAD:-0} == 1 ]]; then action=serve; fi
+    taskset -c "${POOL:-4-7}" "$bin" "$action" /run/test.toml >/run/log 2>&1 &
     rpid=$!
 fi
 for i in {1..200}; do grep -q READY /run/log && break;kill -0 "$rpid";sleep .05;done
@@ -191,6 +193,7 @@ PY
 fi
 ip netns exec ns1 ping -W2 -c1 10.2.0.2 >&2
 ip netns exec ns1 ping -6 -W2 -c1 2001:db8:2::2 >&2
+if [[ ${CHECK_RELOAD:-0} == 1 ]]; then python3 tests/reload.py "$bin" "$rpid" "$mode" >&2; fi
 if [[ ${CHECK_POLICY:-0} == 1 ]]; then python3 tests/dpdk-policy.py >&2;fi
 if [[ ${CHECK_RELAYS:-0} == 1 ]]; then
     source tests/control.sh >&2
