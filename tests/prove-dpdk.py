@@ -48,6 +48,20 @@ prove("a ready broker clears a due retry", bounds + [pending, broker, due >= 0, 
 prove("disabled and connected relay interfaces do not retry",
       bounds + [Or(Not(enabled), listening)], Or(attempt, deadline != -1))
 
+remaining, lifetime = Ints("rs_fast_attempts router_lifetime")
+success, forwarded = Bools("rs_sent ra_forwarded")
+left = If(And(success, remaining > 0), remaining - 1, remaining)
+interval = If(left == 0, 30000, 4000)
+defer = And(forwarded, lifetime > 0)
+refresh = If(lifetime * 750 < 30000, 30000, lifetime * 750)
+rs = [remaining >= 0, remaining <= 3, lifetime >= 0, lifetime <= 65535]
+prove("RS fast attempts saturate and keep a positive retry interval", rs,
+      Or(left < 0, left > remaining, interval < 4000, interval > 30000))
+prove("a missing LAN delivery cannot defer discovery", rs + [Or(Not(forwarded), lifetime == 0)],
+      defer)
+prove("a normal router lifetime is refreshed before expiry", rs + [defer, lifetime > 30],
+      Or(refresh < 30000, refresh >= lifetime * 1000))
+
 # Port readiness is checked on every iteration before the mutation phase.
 # -1 means conflict, 0 absent, 1 verified. A retry has no terminal counter.
 lan, wan, retries = Ints("lan_state wan_state retries")

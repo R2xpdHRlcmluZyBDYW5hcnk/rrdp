@@ -52,7 +52,7 @@ AF_PACKET 开机准备需要提前提供 `tun`、`sch_ingress`、`cls_matchall` 
 
 热加载支持 `routing.rules`、`routing.default_output`、现有防火墙中的普通规则、`monitor.log_level` 和 `monitor.report_samples`。没有早期规则时还可以修改防火墙默认动作。进程名须在启动时已登记，新增 GeoIP 分组须在本地数据库中存在。分流变更用于新连接。访问策略仍可能阻断流量，包括管理流量。重载失败时，磁盘文件保留编辑后的内容。
 
-其他改动需要重启，包括转发模式、设备身份、网口、早期防护、严格检查、CPU 设置、连接容量和中继套接字。重启可能重建 TAP 并中断连接。重新连接后使用 `systemctl status rrdp.service` 及日志确认结果。预检无法保证实际网卡一定可用。切回内核模式前需恢复物理口名称、过滤器及网络配置。`rrdp restore` 只恢复已记录的 CPU 设置。使用 `rrdp unguard IFACE` 移除固定防护前应先准备其他 WAN 防护。
+其他改动需要重启，包括转发模式、设备身份、网口、早期防护、严格检查、CPU 设置、连接容量和中继套接字。重启可能重建 TAP 并中断连接。设置了 systemd `RestrictNetworkInterfaces=` 的服务可能仍引用旧接口编号，需在新 LAN 就绪后重启受影响的网关。重新连接后使用 `systemctl status rrdp.service` 及日志确认结果。预检无法保证实际网卡一定可用。切回内核模式前需恢复物理口名称、过滤器及网络配置。`rrdp restore` 只恢复已记录的 CPU 设置。使用 `rrdp unguard IFACE` 移除固定防护前应先准备其他 WAN 防护。
 
 <a id="relays"></a>
 
@@ -60,4 +60,4 @@ AF_PACKET 开机准备需要提前提供 `tun`、`sch_ingress`、`cls_matchall` 
 
 IPv4 和 IPv6 中继各有独立服务及 JSON 文件。按需安装相应软件包，对照 `RELAY-SHA256SUMS` 校验，在启用前完成配置。独立模式下各自打开套接字。委托模式需要启用 `routing.relay_io.enabled`，将 [IPv4 覆盖配置](../examples/relay-io.conf) 或 [IPv6 覆盖配置](../examples/relay-io-v6.conf) 分别安装到 `/etc/systemd/system/ipv4-relay.service.d/rrdp.conf` 或 `/etc/systemd/system/ipv6-relay.service.d/rrdp.conf`。环境变量中的套接字名须与主配置一致。旧覆盖文件中若有等待套接字 60 秒后退出的脚本，需移除该项。保留 `EnvironmentFile=/etc/rrdp/relay.env` 校验服务端 UID。修改单元后运行 `systemctl daemon-reload`。
 
-`After=rrdp.service` 只约束同时启动时的顺序。两个中继分别管理。即使都未启动，rrdp 也能启动并转发。IPv4 中继 0.2.9 和 IPv6 中继 0.3.8 从启动起每两秒复查缺失接口并重试未建立的监听，不限制重试次数。委托模式始终校验服务端 UID，不会退回原始套接字模式。IPv6 中继重连后会重新发送路由器请求。更新中继程序后，分别重启一次中继服务以加载新版。重建 TAP 后还需确认绑定旧接口的其他客户端已重新连接。中继 JSON 文件由各自服务的重载命令处理。
+`After=rrdp.service` 只约束同时启动时的顺序。两个中继分别管理。即使都未启动，rrdp 也能启动并转发。IPv4 中继 0.2.9 和 IPv6 中继 0.3.8 从启动起每两秒复查缺失接口并重试未建立的监听，不限制重试次数。委托模式始终校验服务端 UID，不会退回原始套接字模式。IPv6 中继重连后重新发送路由器请求。成功发送三次后，每 30 秒继续请求，直到向所有已启用的 LAN 转发了路由器生存期大于零的通告。成功转发后，在生存期的 75% 处重新请求，间隔至少 30 秒。更新中继程序后，分别重启一次中继服务以加载新版。重建 TAP 后还需确认绑定旧接口的其他客户端已重新连接。中继 JSON 文件由各自服务的重载命令处理。

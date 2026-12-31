@@ -1,7 +1,9 @@
 """Check DHCPv4 forwarding, DHCPv6 relay/reply and IPv6 RA delivery."""
 import socket as s
+import os
 import struct
 import sys
+import time
 
 server = sys.argv[1] == 'server'
 interface = 'p2' if server else 'p1'
@@ -21,6 +23,23 @@ icmp.setsockopt(s.SOL_SOCKET,s.SO_BINDTODEVICE,interface.encode()+b'\0')
 icmp.setsockopt(s.IPPROTO_IPV6,s.IPV6_MULTICAST_IF,index)
 icmp.setsockopt(s.IPPROTO_IPV6,s.IPV6_MULTICAST_HOPS,255)
 icmp.settimeout(4)
+if os.getenv('CHECK_RS_RETRY') == '1':
+    if server:
+        # The first three router solicitations (at 0, 4 and 8 s) go unanswered.
+        time.sleep(15)
+        icmp.setsockopt(s.IPPROTO_IPV6, s.IPV6_JOIN_GROUP,
+                        s.inet_pton(s.AF_INET6, 'ff02::2')+struct.pack('I', index))
+        deadline = time.monotonic()+35
+        while True:
+            icmp.settimeout(max(0, deadline-time.monotonic()))
+            packet, peer = icmp.recvfrom(4096)
+            if packet[:2] == b'\x85\0' and peer[0] == 'fe80::2:1':
+                break
+        print('Router solicitation after initial burst PASS', flush=True)
+    else:
+        icmp.settimeout(55)
+    v4.settimeout(55)
+    v6.settimeout(55)
 xid=b'\x12\x34\x56'
 if server:
     v6.setsockopt(s.IPPROTO_IPV6,s.IPV6_JOIN_GROUP,s.inet_pton(s.AF_INET6,'ff05::1:3')+struct.pack('I',index))

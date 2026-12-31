@@ -24,6 +24,7 @@ const RECONCILE_DELAY: Duration = Duration::from_secs(2);
 const RS_INITIAL_DELAY: Duration = Duration::from_millis(100);
 const RS_INTERVAL: Duration = Duration::from_secs(4);
 const RS_ATTEMPTS: u8 = 3;
+const RS_RETRY: Duration = Duration::from_secs(30);
 const PROBE_METRIC: u32 = 128;
 
 pub struct Interface {
@@ -145,6 +146,31 @@ impl Interface {
 struct Solicitations {
     at: Instant,
     remaining: u8,
+}
+
+impl Solicitations {
+    fn sent(&mut self, now: Instant, success: bool) {
+        if success {
+            self.remaining = self.remaining.saturating_sub(1);
+        }
+        self.at = now
+            + if self.remaining == 0 {
+                RS_RETRY
+            } else {
+                RS_INTERVAL
+            };
+    }
+
+    fn advertised(&mut self, now: Instant, lifetime: u16, forwarded: bool) {
+        // A successful RS write does not establish a route on the LAN.
+        // Defer probing only after forwarding a nonzero router lifetime.
+        if forwarded && lifetime != 0 {
+            self.remaining = 0;
+            self.at = now + RS_RETRY.max(Duration::from_millis(u64::from(lifetime) * 750));
+        } else if self.remaining == 0 {
+            self.at = self.at.min(now + RS_RETRY);
+        }
+    }
 }
 
 struct Withdrawal {
@@ -317,7 +343,8 @@ impl Daemon {
                     }
                     Err(e) if startup => warn!("Waiting for relay on {}: {e:#}", iface.link.name),
                     Err(e) => {
-                        return Err(e).with_context(|| format!("open relay on {}", iface.link.name));
+                        return Err(e)
+                            .with_context(|| format!("open relay on {}", iface.link.name));
                     }
                 }
             }
@@ -627,16 +654,26 @@ impl Daemon {
                 );
             }
         }
+        let mut sent = false;
+        let mut missed = false;
         for downstream in self
             .interfaces
             .values()
-            .filter(|iface| !iface.upstream && iface.listeners.is_some())
+            .filter(|iface| !iface.upstream && iface.enabled)
         {
             let mut forwarded = data.to_vec();
             if let Some(mac) = downstream.link.mac {
                 router::rewrite_source_option(&mut forwarded, mac);
             }
-            downstream.send_router(router::ALL_NODES, &forwarded);
+            if downstream.send_router(router::ALL_NODES, &forwarded) {
+                sent = true;
+            } else {
+                missed = true;
+            }
+        }
+        let upstream = self.interfaces.get_mut(name).expect("known interface");
+        if let Some(timer) = &mut upstream.solicit {
+            timer.advertised(now, u16::from_be_bytes([data[6], data[7]]), sent && !missed);
         }
     }
 
@@ -725,13 +762,8 @@ impl Daemon {
         for iface in self.interfaces.values_mut() {
             if iface.solicit.as_ref().is_some_and(|timer| timer.at <= now) {
                 let mut timer = iface.solicit.take().expect("due solicitation");
-                if iface.send_solicitation() {
-                    timer.remaining -= 1;
-                }
-                if timer.remaining > 0 {
-                    timer.at = now + RS_INTERVAL;
-                    iface.solicit = Some(timer);
-                }
+                timer.sent(now, iface.send_solicitation());
+                iface.solicit = Some(timer);
             }
         }
         let due: Vec<_> = self
@@ -863,12 +895,12 @@ impl Daemon {
             }
             return;
         }
-        let was_running = old.link.running;
+        let refresh = !old.link.running || old.listeners.is_none();
         let replaced = old.link.index != link.index;
         if replaced {
             self.retire_link(&name);
         }
-        let new_addresses = if link.running && (replaced || !was_running) {
+        let new_addresses = if link.running && (replaced || refresh) {
             self.kernel.addresses(link.index).ok()
         } else {
             None
@@ -898,6 +930,16 @@ impl Daemon {
             Ok(listeners) => {
                 iface.listeners = Some(listeners);
                 iface.start_soliciting();
+                if !iface.upstream {
+                    let next = Instant::now() + RS_INITIAL_DELAY;
+                    for timer in self
+                        .interfaces
+                        .values_mut()
+                        .filter_map(|i| i.solicit.as_mut())
+                    {
+                        timer.at = timer.at.min(next);
+                    }
+                }
                 self.mirrors
                     .seed(&self.kernel, &self.interfaces, &self.interfaces[&name]);
                 self.mirrors.reassert(&self.kernel, &self.interfaces);
@@ -965,6 +1007,32 @@ fn disable_proxy(iface: &Interface) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn solicitation_continues_until_the_lan_gets_a_route() {
+        let now = Instant::now();
+        let mut timer = Solicitations {
+            at: now,
+            remaining: RS_ATTEMPTS,
+        };
+        timer.sent(now, false);
+        assert_eq!(timer.remaining, RS_ATTEMPTS);
+        for _ in 0..RS_ATTEMPTS {
+            timer.sent(timer.at, true);
+        }
+        assert_eq!(timer.remaining, 0);
+        for _ in 0..100 {
+            let at = timer.at;
+            timer.sent(at, true);
+            timer.advertised(at, 1800, false);
+            assert_eq!(timer.at, at + RS_RETRY);
+        }
+        let at = timer.at;
+        timer.advertised(at, 1800, true);
+        assert_eq!(timer.at, at + Duration::from_secs(1350));
+        timer.advertised(at, 0, true);
+        assert_eq!(timer.at, at + RS_RETRY);
+    }
 
     #[test]
     fn dhcp_link_address_prefers_a_live_non_tentative_address() {

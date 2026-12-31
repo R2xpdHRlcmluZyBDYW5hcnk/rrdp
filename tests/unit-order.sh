@@ -2,6 +2,7 @@
 # Stop, restart and activation must be independent in both package families.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+grep -qx 'UnsetEnvironment=JOURNAL_STREAM' rrdp.service
 units=(rrdp.service examples/relay-io.conf examples/relay-io-v6.conf)
 for name in ipv4-relay ipv6-relay; do
     units+=("components/$name/$name.service")

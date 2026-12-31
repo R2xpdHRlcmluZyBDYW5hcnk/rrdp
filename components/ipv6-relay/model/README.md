@@ -43,7 +43,7 @@ guarantee. Safety checks do not require the environment to send any packet.
 ## DHCPv6, router advertisements and neighbor discovery
 
 The model tracks one prefix on two WANs and one representative router
-solicitation timer with three successful attempts. There is one withdrawal
+solicitation timer covering the first three successful attempts. The runtime also schedules slow probes and lifetime refreshes after that burst. Those later deadlines are checked separately in [the timer model](../../../tests/prove-dpdk.py). There is one withdrawal
 watch per prefix. The default miss threshold is three. Larger miss counts
 collapse to that threshold because only the threshold comparison and renewal
 affect future decisions here.
