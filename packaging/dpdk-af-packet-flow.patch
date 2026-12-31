@@ -1,0 +1,12 @@
+--- a/drivers/net/af_packet/rte_eth_af_packet.c
++++ b/drivers/net/af_packet/rte_eth_af_packet.c
+@@ -859 +859,5 @@
+-	if (!fanout_mode) {
++	/* Stable flow placement, leaving fragment handling to the stack. */
++	if (fanout_mode && !strcmp(fanout_mode, "flow"))
++		return PACKET_FANOUT_HASH;
++
++	if (!fanout_mode) {
+@@ -1465 +1469 @@
+-	"fanout_mode=<hash|lb|cpu|rollover|rnd|qm> "
++	"fanout_mode=<flow|hash|lb|cpu|rollover|rnd|qm> "

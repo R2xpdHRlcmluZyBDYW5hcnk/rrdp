@@ -16,6 +16,7 @@ mod dpdk;
 mod endpoint;
 mod fast;
 mod geo;
+mod memory;
 mod policy;
 mod relay_io;
 mod reload;
@@ -256,6 +257,12 @@ fn cleanup() -> Result<()> {
 }
 fn main() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
+    if matches!(
+        args.first().map(String::as_str),
+        Some("run" | "serve" | "dpdk")
+    ) {
+        memory::limit()?;
+    }
     match args.as_slice() {
         [cmd] if cmd == "reload" => reload::request(),
         [cmd] if cmd == "restart" => reload::restart(),

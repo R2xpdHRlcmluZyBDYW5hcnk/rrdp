@@ -216,6 +216,33 @@ fi
 for i in {1..200}; do grep -q READY /run/log && break;kill -0 "$rpid";sleep .05;done
 grep -q READY /run/log
 sleep 1
+if [[ ${CHECK_QUEUES:-0} == 1 ]]; then
+    [[ $mode == dpdk ]]
+    python3 - "$rpid" <<'PY'
+from pathlib import Path
+import os, re, sys
+log = Path("/run/log").read_text()
+pool = sorted(os.sched_getaffinity(int(sys.argv[1])))
+requested = min(len(pool),64)
+queues = int(os.environ.get("EXPECT_QUEUES",requested))
+assert 1 <= queues <= requested
+count = queues if queues > 1 else min(len(pool),2)
+limits = (Path("/proc",sys.argv[1],"limits")).read_text()
+soft, hard = map(int,re.search(r"Max address space\s+(\d+)\s+(\d+)",limits).groups())
+ram = int(Path("/proc/meminfo").read_text().split("MemTotal:")[1].split()[0])*1024
+assert 0 < soft == hard <= ram//2
+assert f"rrdp memory limit={soft} bytes" in log
+assert f"DPDK requested queues={len(pool)} " in log
+assert f"READY DPDK backend=AfPacket workers={count} queues={queues}" in log
+assert len(re.findall(rf"^DPDK port [0-9]+ .* queues={queues}/{queues}$", log, re.M)) == 4
+tasks = Path("/proc", sys.argv[1], "task")
+workers = [int(t.name) for t in tasks.iterdir() if (t/"comm").read_text().startswith("rr-dpdk")]
+assert len(workers) == count
+if queues > 1:
+    assert sorted(sorted(os.sched_getaffinity(t)) for t in workers) == [[c] for c in pool[:count]]
+    assert all(os.getpriority(os.PRIO_PROCESS, t) == os.getpriority(os.PRIO_PROCESS, int(sys.argv[1])) for t in workers)
+PY
+fi
 if [[ ${CHECK_IDLE:-0} == 1 ]]; then
     grep -Eq '^DPDK idle wake_fds=[1-9]' /run/log
     python3 - "$rpid" <<'PY'

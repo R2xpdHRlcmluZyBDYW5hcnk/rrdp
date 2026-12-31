@@ -3,6 +3,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 grep -qx 'UnsetEnvironment=JOURNAL_STREAM' rrdp.service
+grep -qx 'MemoryMax=50%' rrdp.service
+grep -qx 'MemoryHigh=45%' rrdp.service
+grep -qx 'MemorySwapMax=0' rrdp.service
 units=(rrdp.service examples/relay-io.conf examples/relay-io-v6.conf)
 for name in ipv4-relay ipv6-relay; do
     units+=("components/$name/$name.service")

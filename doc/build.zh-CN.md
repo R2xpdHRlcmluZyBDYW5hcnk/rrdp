@@ -12,7 +12,10 @@ GitHub Actions 的 **Linux packages** 工作流在推送 `release/**` 分支时�
 
 在 [DPDK 26.11](https://github.com/DPDK/dpdk/releases/tag/v26.11) 源码目录构建，为每个架构使用独立暂存目录。以下命令适用于本机架构。交叉构建还需要工作流中的 Meson 交叉配置和目标 pkg-config 搜索路径。
 
+先将 `RRDP_SRC` 设为 rrdp 源码的绝对路径。在干净的 DPDK 源码目录中先应用一次补丁。它为 AF_PACKET 增加按流分配的 `flow` 选项，保留原有分片处理，避免队列拥塞时将同一条流临时改送其他队列。
+
 ```bash
+patch --batch --fuzz=0 -p1 < "$RRDP_SRC/packaging/dpdk-af-packet-flow.patch"
 meson setup build --prefix=/usr --libdir=lib -Ddrivers_install_subdir=rrdp/pmds \
   -Dplatform=generic -Ddefault_library=static -Dbuildtype=release \
   -Denable_drivers=net/r8169,net/tap,net/af_packet,net/ring,net/null,mempool/ring,bus/pci,bus/vdev \
@@ -52,7 +55,7 @@ verus --no-cheating --crate-type lib bpf/src/decision.rs
 python3 tests/prove.py
 python3 tests/prove-dpdk.py
 bin=target/x86_64-unknown-linux-gnu/release/rrdp
-sudo env POOL=0-3 CHECK_RELOAD=1 bash tests/dpdk-lab.sh "$bin" dpdk
+sudo env POOL=0-3 CHECK_QUEUES=1 CHECK_IDLE=1 CHECK_RELOAD=1 bash tests/dpdk-lab.sh "$bin" dpdk
 sudo env POOL=0-3 CHECK_RELOAD=1 bash tests/dpdk-lab.sh "$bin" ebpf
 ```
 

@@ -27,7 +27,7 @@
 (allow rrdp_t init_t (unix_stream_socket (getattr write read ioctl)))
 (allow rrdp_t init_t (unix_dgram_socket (sendto)))
 (allow rrdp_t systemd_runtime_notify_t (sock_file (write)))
-(allow rrdp_t self (process (fork getcap getattr getsched setsched getrlimit signal signull sigchld sigkill)))
+(allow rrdp_t self (process (fork getcap getattr getsched setsched getrlimit setrlimit signal signull sigchld sigkill)))
 (allow rrdp_t self (capability (net_admin net_raw net_bind_service dac_override)))
 (allow rrdp_t self (capability2 (bpf perfmon)))
 (allow rrdp_t self (bpf (map_create map_read map_write prog_load prog_run)))

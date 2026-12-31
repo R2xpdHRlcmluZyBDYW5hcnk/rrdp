@@ -57,7 +57,7 @@ Port preparation runs before the network manager. A conflicting name, active unp
 | Field | Template or example | Meaning |
 | --- | --- | --- |
 | `log_level`? | `"error"` | `"error"` is the fallback. `"info"` adds statistics, device changes, IRQ moves and update messages. Some startup messages are unconditional. |
-| `cpus` | `"auto"` | Online CPUs allowed by process affinity. An explicit set such as `"0,2-5"` must be nonempty, contain only available CPUs and use IDs from 0 to 65535. DPDK workers remain schedulable across this set. |
+| `cpus` | `"auto"` | Online CPUs allowed by process affinity. An explicit set such as `"0,2-5"` must be nonempty, contain only available CPUs and use IDs from 0 to 65535. DPDK requests one queue pair per effective logical CPU, up to 64. Driver and memory limits can reduce this count. Multiqueue CPU IDs must be below 1024. See the [operations guide](operations.md). |
 | `interval_ms` | `3000` | Positive sampling interval in milliseconds. DPDK also checks routing events on a shorter wait capped at 350 ms. |
 | `report_samples` | `10` | Positive number of monitoring iterations per periodic report. The duration depends on wakeups and the active backend. |
 

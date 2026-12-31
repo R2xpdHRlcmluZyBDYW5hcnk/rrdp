@@ -4,7 +4,7 @@
 
 ## 安装准备
 
-发行包面向支持 BPF、TCX、bpffs 和 cgroup v2 的 Linux 6.12 及以上版本。处理器须为 ARM64 或支持 x86-64-v3。先对照 `SHA256SUMS` 校验安装包。在 ARM64 上可用 `apt install ./rrdp_0.3.3-1_arm64.deb` 或 `dnf install ./rrdp-0.3.3-1.arm64.rpm` 安装。首次安装后需要手动启用服务。升级保留已修改的配置，不会自动重启旧进程。
+发行包面向支持 BPF、TCX、bpffs 和 cgroup v2 的 Linux 6.12 及以上版本。处理器须为 ARM64 或支持 x86-64-v3。先对照 `SHA256SUMS` 校验安装包。在 ARM64 上可用 `apt install ./rrdp_0.3.4-1_arm64.deb` 或 `dnf install ./rrdp-0.3.4-1.arm64.rpm` 安装。首次安装后需要手动启用服务。升级保留已修改的配置，不会自动重启旧进程。
 
 主服务使用专用账户 `rrdp` 和 `NoNewPrivileges=yes`，保留网络、BPF、性能监测及访问 IRQ 文件所需的 Linux capabilities。安装时创建账户、`/etc/rrdp` 和 `/var/lib/rrdp`。配置文件属主和属组为 `root:rrdp`，权限为 `0640`。已有 GeoIP 数据库需要允许服务账户读取。随包文档和样例位于 `/usr/share/doc/rrdp`。
 
@@ -24,7 +24,15 @@ rrdp plan /etc/rrdp/config.toml
 
 `forwarding = "kernel"` 时，Linux 直接管理物理接口，TCX 程序负责路由，可以通过 XDP 或 RPS 分配收包处理。旧配置省略 `forwarding` 时也会选择此模式。
 
-`forwarding = "dpdk"` 时，物理口收发以太网帧，Linux 使用两个以逻辑 LAN 和 WAN 命名的 TAP 虚拟网卡。满足条件的普通单播流量由 DPDK 直接转发。本机流量、虚拟出口、分片、控制协议和邻居未解析等情况经 TAP 和 TCX 处理，共享策略及连接状态。此路径不使用 AF_XDP。每个方向的发送队列由单一线程负责。至少有两个可用 CPU 时，Linux 在允许的 CPU 中调度两个工作线程。AF_PACKET 通常在连续 32 轮空闲后等待收包事件，最长等待 5 毫秒。流量密集且有可用事件源时，工作线程每 32 个空轮次检查一次时间。距上次收包不足 250 微秒时可继续轮询，减少睡眠和唤醒。持续小包流量可能增加 CPU 占用。中断 2 毫秒后，下一轮收包从冷状态开始。PCI 模式或没有可用事件源时短暂休眠。饱和流量下仍可能占满两个核。
+`forwarding = "dpdk"` 时，物理口收发以太网帧，Linux 使用两个以逻辑 LAN 和 WAN 命名的 TAP 虚拟网卡。满足条件的普通单播流量由 DPDK 直接转发。本机流量、虚拟出口、分片、控制协议和邻居未解析等情况经 TAP 和 TCX 处理，共享策略及连接状态。此路径不使用 AF_XDP。每条收发队列由单一线程负责。
+
+DPDK 按 `monitor.cpus` 的有效逻辑 CPU 数量为每个端口申请收发队列对，TAP 最多 64 对。多队列模式下，线程按 CPU 编号升序绑定，每个线程负责两侧物理口和两个 TAP 上同一编号的队列。CPU 编号须小于 1024。只有一对队列时，一个线程处理双向流量，若有多个 CPU 则由两个线程按方向分工。工作线程继承服务的调度优先级。持续轮询会占用同核任务的执行时间。
+
+启动时，所有端口采用共同支持的队列数。AF_PACKET 按流哈希分队列，少量大流可能集中在一个队列。每个物理口单独尝试绕过排队规则和扩大环形缓冲。驱动拒绝某档配置时，先关闭该口的绕过选项，再逐档缩小缓冲并重新尝试。每队列每方向 256 到 4096 帧，每个端口每方向合计最多 16384 帧。PCI 在两侧均支持时尝试 RSS 硬件分流，启动后读回确认。更深的 PCI 接收队列失败时重试默认深度。多队列初始化失败时释放本轮资源并减少队列，最低为一对。日志中的 `READY DPDK` 给出实际线程数和队列数。基础收发、设备身份或入口隔离校验失败时停止启动。
+
+服务启用 `MemoryHigh=45%`、`MemoryMax=50%` 和 `MemorySwapMax=0`。守护进程还将地址空间限制在启动时系统总内存的一半以内，保留更低的进程限制和可见的 cgroup v2 内存上限。该限制包含映射的收发环和大页。启动预算为控制面、连接跟踪和工作线程预留空间，再选择 DPDK 内存池、缓冲大小和队列数。内核分配的实际开销取决于配置和内核记账。预算不足时可减少连接跟踪容量或 CPU 数。
+
+有事件源时，每 32 个空轮次检查一次等待条件。多队列模式在本队列处理报文后的 8 毫秒内继续轮询，单队列在流量密集且上次收包距今不足 250 微秒时继续轮询。随后等待收包事件，最长 5 毫秒。持续流量可能使工作线程长时间满载。PCI 或事件源不可用时使用短暂休眠。
 
 ## DPDK 端口准备
 
@@ -33,7 +41,7 @@ rrdp plan /etc/rrdp/config.toml
 物理网口缺失时，服务每两秒重新检查两个设备，并向 systemd 延长启动等待时间。没有重试次数上限，物理口一直缺失可能使网络启动一直等待。设备身份不符、名称冲突、端口占用或配置错误仍会导致启动失败。
 
 * **AF_PACKET** 保留 r8169。设置 `prepare_pci` 时，服务核对设备身份后对未启用且无地址的网卡改名，在启用网口前安装入口隔离。已准备的物理口可以复用。省略此项时需要外部完成准备。物理口 MTU 为 1500，无上层 master 和 IP 地址，关闭 GRO 和 IPv6 自动地址生成，接收全部组播，WAN 额外启用混杂模式。clsact 入口仅安装 `matchall skip_hw action drop`，防止 Linux 重复收到报文。
-* **PCI** 需要两块预先绑定 `uio_pci_generic` 的 RTL8125、DMA 缓存一致性、物理地址模式和挂载于 `/dev/hugepages` 的大页。EAL 请求 128 MiB。UIO 没有 DMA 隔离，ARM64 上此路径仍属实验功能。rrdp 不切换 PCI 驱动，也不依赖 DKMS。
+* **PCI** 需要两块预先绑定 `uio_pci_generic` 的 RTL8125、DMA 缓存一致性、物理地址模式和挂载于 `/dev/hugepages` 的大页。EAL 请求 64 或 128 MiB。UIO 没有 DMA 隔离，ARM64 上此路径仍属实验功能。rrdp 不切换 PCI 驱动，也不依赖 DKMS。
 
 AF_PACKET 开机准备需要提前提供 `tun`、`sch_ingress`、`cls_matchall` 和 `act_gact`。NetworkManager 忽略物理口，按接口名及驱动 `tun` 匹配并自动连接逻辑 LAN 和 WAN。配置 `tun.mode=tap`、`tun.pi=yes`、`tun.multi-queue=yes`、`tun.vnet-hdr=no`，对相应设备设置 `keep-configuration=no`。关闭旧以太网配置的自动连接，保留 LAN 地址、WAN DHCP 客户端标识、IPv6 设置和路由优先级。DHCP 续租及路由通告仍由网络管理器处理。
 

@@ -11,10 +11,10 @@ use std::{
 pub(super) struct Sources(Vec<OwnedFd>);
 
 impl Sources {
-    // net_af_packet has no RX interrupt callback. Discover the one ETH_P_ALL
-    // ring and the paired TAP queue(s) after PMD start, before publishing
+    // net_af_packet has no RX interrupt callback. Discover the ETH_P_ALL
+    // rings and the paired TAP queues after PMD start, before publishing
     // the device. Never read, change flags or take ownership of a PMD fd.
-    pub(super) fn open(wire: &str, tap: &str) -> Result<Self> {
+    pub(super) fn open(wire: &str, tap: &str, queues: u16) -> Result<Self> {
         let index = crate::device::index(wire)?.to_string();
         let table = fs::read_to_string("/proc/self/net/packet")?;
         let sockets = table
@@ -59,7 +59,10 @@ impl Sources {
             fds.push(unsafe { OwnedFd::from_raw_fd(copy) });
             wire_count += usize::from(is_wire);
         }
-        ensure!(wire_count == 1 && fds.len() >= 2, "missing wake source");
+        ensure!(
+            wire_count == usize::from(queues) && fds.len() >= 2 * usize::from(queues),
+            "missing wake source"
+        );
         Ok(Self(fds))
     }
 }
@@ -70,10 +73,11 @@ pub(super) struct Wait<'a> {
     spurious: u32,
     last_work: Instant,
     credit: u64,
+    multi: bool,
 }
 
 impl<'a> Wait<'a> {
-    pub(super) fn new(groups: &'a [Sources]) -> Self {
+    pub(super) fn new(groups: &'a [Sources], multi: bool) -> Self {
         let mut fds = Vec::new();
         if groups.iter().all(|s| !s.0.is_empty()) {
             for fd in groups.iter().flat_map(|s| &s.0) {
@@ -87,6 +91,7 @@ impl<'a> Wait<'a> {
             spurious: 0,
             last_work: Instant::now(),
             credit: 0,
+            multi,
         }
     }
 
@@ -102,9 +107,11 @@ impl<'a> Wait<'a> {
             self.spurious = 0;
             if !self.fds.is_empty() {
                 let now = clock();
-                let gap = now.duration_since(self.last_work).as_nanos();
-                self.credit =
-                    crate::rules::poll_credit(self.credit, gap.try_into().unwrap_or(u64::MAX));
+                if !self.multi {
+                    let gap = now.duration_since(self.last_work).as_nanos();
+                    self.credit =
+                        crate::rules::poll_credit(self.credit, gap.try_into().unwrap_or(u64::MAX));
+                }
                 self.last_work = now;
             }
             return false;
@@ -114,9 +121,16 @@ impl<'a> Wait<'a> {
         }
         // Check time only once per 32 empty rounds. Never renew the
         // deadline on an empty round or a spurious readiness event.
-        if self.credit >= 1_000_000
-            && clock().duration_since(self.last_work) < Duration::from_micros(250)
-        {
+        // Per-queue gaps grow when flows are spread out. Only real work
+        // in this queue renews the window. Sibling wakeups never do.
+        let hot = if self.multi {
+            !self.fds.is_empty()
+                && clock().duration_since(self.last_work) < Duration::from_millis(8)
+        } else {
+            self.credit >= 1_000_000
+                && clock().duration_since(self.last_work) < Duration::from_micros(250)
+        };
+        if hot {
             self.empty = 0;
             return false;
         }
@@ -143,7 +157,7 @@ mod tests {
     fn burst_expires_without_extending_on_readiness() {
         let (reader, writer) = UnixDatagram::pair().unwrap();
         let src = [Sources(vec![reader.into()])];
-        let mut wait = Wait::new(&src);
+        let mut wait = Wait::new(&src, false);
         let start = Instant::now();
         let at = |us| start + Duration::from_micros(us);
         for i in 0..10 {
@@ -169,9 +183,29 @@ mod tests {
     }
 
     #[test]
+    fn multi_queue_deadline_is_local_and_expires() {
+        let (reader, writer) = UnixDatagram::pair().unwrap();
+        let src = [Sources(vec![reader.into()])];
+        let mut a = Wait::new(&src, true);
+        let mut b = Wait::new(&src, true);
+        let start = Instant::now();
+        let at = |us| start + Duration::from_micros(us);
+        assert!(!a.step(true, || at(10_000)));
+        writer.send(b"x").unwrap();
+        for i in 1..=32 {
+            assert!(!a.step(false, || at(17_999)));
+            assert_eq!(b.step(false, || at(17_999)), i == 32);
+        }
+        for i in 1..=32 {
+            assert_eq!(a.step(false, || at(18_000)), i == 32);
+        }
+        assert_eq!(a.last_work, at(10_000));
+    }
+
+    #[test]
     fn missing_wake_source_keeps_the_sleep_fallback() {
         let src = [Sources::default()];
-        let mut wait = Wait::new(&src);
+        let mut wait = Wait::new(&src, false);
         for _ in 0..64 {
             assert!(!wait.step(true, || panic!("no adaptive clock")));
         }
@@ -185,7 +219,7 @@ mod tests {
     fn idle_does_not_consume_a_packet() {
         let (reader, writer) = UnixDatagram::pair().unwrap();
         let src = [Sources(vec![reader.try_clone().unwrap().into()])];
-        let mut wait = Wait::new(&src);
+        let mut wait = Wait::new(&src, false);
         for _ in 0..31 {
             assert!(!wait.after_round(false));
         }

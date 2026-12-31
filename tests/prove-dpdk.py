@@ -74,7 +74,7 @@ prove("both ports verified before mutation", ports + [activate], Or(lan != 1, wa
 prove("any retry count permits continued waiting", ports + [Not(invalid), Or(wan == 0, lan == 0)],
       Not(waiting))
 
-# One logical owner for each side. Linux may schedule each on any CPU.
+# The single-queue layout has one logical owner per direction.
 a, b, q, cpu_a, cpu_b = Ints("a b q cpu_a cpu_b")
 sides = [a >= 0, a < 2, b >= 0, b < 2, a != b]
 # RX, TX and their TAP counterparts have separate queue namespaces.
@@ -83,6 +83,103 @@ for op, x, y in (("wire RX", a, b), ("wire TX", 1-a, 1-b),
     prove(op + " cannot have two logical owners", sides, And(q == x, q == y))
 prove("complete egress ownership", sides + [q >= 0, q < 2],
       And(q != 1-a, q != 1-b))
+
+# Two workers on one queue split it by direction. With multiple
+# queues, the same owner handles both directions of its queue.
+n, owner, peer, queue, side, other_side, cpu_i, cpu_j = Ints(
+    "n owner worker_b queue side other_side cpu_i cpu_j")
+qcount, = Ints("qcount")
+split = And(qcount == 1, n == 2)
+valid_pool = [n >= 1, n <= 64, Or(qcount == n, split)]
+cores, = Ints("cores")
+requested = If(cores > 64, 64, cores)
+prove("one initial queue pair per allowed CPU up to the TAP limit", [cores > 0],
+      Or(requested < 1, requested > cores, requested > 64,
+         And(cores <= 64, requested != cores)))
+prove("fallback never needs more workers than assigned CPUs",
+      valid_pool + [cores >= 2, qcount <= requested], n > cores)
+bounds_q = valid_pool + [queue >= 0, queue < qcount, side >= 0, side < 2]
+def owns(index, qid, direction):
+    return And(index >= 0, index < n, direction >= 0, direction < 2,
+               qid == If(split, 0, index), Or(Not(split), index == direction))
+
+expected = If(split, side, queue)
+prove("queue pair coverage", bounds_q, Not(owns(expected, queue, side)))
+prove("queue ID in range", valid_pool + [owns(owner, queue, side)],
+      Or(queue < 0, queue >= qcount))
+for label, left, right in (("wire RX", side, other_side),
+                           ("wire TX", 1-side, 1-other_side),
+                           ("TAP RX", 3-side, 3-other_side),
+                           ("TAP TX", side+2, other_side+2)):
+    prove(label + " queue has only one owner",
+          valid_pool + [owner != peer, owns(owner, queue, side),
+                        owns(peer, queue, other_side)], left == right)
+prove("each multiqueue worker covers both directions of its queue",
+      valid_pool + [qcount > 1, owner >= 0, owner < n],
+      Not(And(owns(owner, owner, 0), owns(owner, owner, 1))))
+# CPU indices come from a strictly increasing set, not a contiguous range.
+prove("multiqueue bindings are injective",
+      valid_pool + [qcount > 1, owner >= 0, peer < n, owner < peer,
+                    cpu_i >= 0, cpu_j < 1024, cpu_j >= cpu_i + (peer - owner)],
+      cpu_i == cpu_j)
+# Assume ordinary cgroup v2 limits (or infinity), valid MemTotal and
+# successful setrlimit. MemoryMax also covers other charged allocations.
+total, inherited, parent, cap, sessions, mib, frames, advertised = Ints(
+    "total inherited parent cap sessions mib frames advertised")
+half = total / 2
+process = If(inherited < half, inherited, half)
+bound = If(parent < process, parent, process)
+mem = [total >= 0, inherited >= 0, parent >= 0, cap == bound, cap > 0,
+       mib == cap / (1 << 20), sessions >= 0, sessions <= 4294967295]
+prove("process cannot raise an inherited limit or exceed half of RAM", mem,
+      Or(cap > inherited, cap > parent, 2*cap > total))
+reserve = 64 + (sessions + 1023)/1024
+eal = If(mib >= reserve + 224, 128, 64)
+spare = mib - eal - reserve - 4*n
+# At most 64 queues, 2 ports, 2 directions, 2048 bytes per frame.
+# Enumerate q to avoid non-linear integer arithmetic.
+ring = sum(If(qcount == k, frames * k, 0) for k in range(1,65))
+fit = mem + valid_pool + [frames >= 256, frames <= 4096,
+                          ring <= 16384, ring <= spare * 128]
+prove("admitted EAL, reserved space and rings fit under the cap", fit,
+      (eal + reserve + n*4)*(1 << 20) + ring*8192 > cap)
+prove("ring sizing arithmetic fits a u64", mem + valid_pool + [total < 2**64, spare >= 0],
+      128*spare >= 2**64)
+next_q = If(And(advertised >= 1, advertised < qcount), advertised, (qcount+1)/2)
+prove("queue retries strictly descend to the base case",
+      valid_pool + [qcount > 1, advertised >= 0], Or(next_q < 1, next_q >= qcount))
+prove("a lower reported queue limit is respected",
+      valid_pool + [advertised >= 1, advertised < qcount], next_q > advertised)
+prove("ring retry shrinks and never jumps below minimum",
+      [frames >= 512, frames <= 4096], Or(frames/2 < 256, frames/2 >= frames))
+rss, hash_types, started, readback = Bools("rss hash_types started readback")
+pci_ready = And(started, qcount <= advertised, Or(qcount == 1, And(rss, hash_types, readback)))
+prove("PCI multi-queue requires supported and confirmed RSS",
+      valid_pool + [qcount > 1, pci_ready],
+      Or(Not(rss), Not(hash_types), Not(readback), qcount > advertised))
+
+# Direct packets are compacted by swapping the next unprocessed slot
+# with the first non-direct slot. This permutation preserves both the
+# direct prefix and the unprocessed suffix and cannot duplicate an mbuf.
+pos, done, t1, t2 = Ints("pos done t1 t2")
+def swap(t):
+    return If(t == done, pos, If(t == pos, done, t))
+prefix = [0 <= done, done <= pos, pos < 32, 0 <= t1, t1 < 32, 0 <= t2, t2 < 32]
+prove("compaction never aliases distinct slots", prefix + [t1 != t2], swap(t1) == swap(t2))
+prove("compaction preserves the direct prefix and untouched suffix", prefix,
+      Or(swap(pos) != done, And(Or(t1 < done, t1 > pos), swap(t1) != t1)))
+
+
+elapsed, later = Ints("elapsed later")
+event, = Bools("event")
+# At each 32-empty-round checkpoint, the time test is queue-local.
+def spin(t):
+    return And(event, t < 8_000_000)
+prove("no extension by sibling readiness", [elapsed >= 8_000_000, later >= elapsed],
+      Or(spin(elapsed), spin(later)))
+prove("no busy wait without event sources", [Not(event), elapsed >= 0], spin(elapsed))
+prove("keep polling inside the multi-queue window",
+      [event, elapsed >= 0, elapsed < 8_000_000], Not(spin(elapsed)))
 
 # Assume a monotonic clock and a running worker. Each nonempty round
 # replenishes once. An empty round never moves the last-work timestamp.

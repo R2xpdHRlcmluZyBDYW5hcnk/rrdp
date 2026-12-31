@@ -12,7 +12,10 @@ The workflow lists the exact packages, compiler versions, download URLs and chec
 
 From a [DPDK 26.11](https://github.com/DPDK/dpdk/releases/tag/v26.11) source directory, use a separate staging directory for each target. The following commands build for the host. Cross builds need the Meson cross file and target pkg-config search path shown in the workflow.
 
+Set `RRDP_SRC` to the absolute path of the rrdp source tree. Apply the patch once inside a clean DPDK source directory. The AF_PACKET `flow` mode uses flow hashing without IP reassembly or rollover to another queue when one queue fills.
+
 ```bash
+patch --batch --fuzz=0 -p1 < "$RRDP_SRC/packaging/dpdk-af-packet-flow.patch"
 meson setup build --prefix=/usr --libdir=lib -Ddrivers_install_subdir=rrdp/pmds \
   -Dplatform=generic -Ddefault_library=static -Dbuildtype=release \
   -Denable_drivers=net/r8169,net/tap,net/af_packet,net/ring,net/null,mempool/ring,bus/pci,bus/vdev \
@@ -52,7 +55,7 @@ verus --no-cheating --crate-type lib bpf/src/decision.rs
 python3 tests/prove.py
 python3 tests/prove-dpdk.py
 bin=target/x86_64-unknown-linux-gnu/release/rrdp
-sudo env POOL=0-3 CHECK_RELOAD=1 bash tests/dpdk-lab.sh "$bin" dpdk
+sudo env POOL=0-3 CHECK_QUEUES=1 CHECK_IDLE=1 CHECK_RELOAD=1 bash tests/dpdk-lab.sh "$bin" dpdk
 sudo env POOL=0-3 CHECK_RELOAD=1 bash tests/dpdk-lab.sh "$bin" ebpf
 ```
 

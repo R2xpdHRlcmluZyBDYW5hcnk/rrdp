@@ -18,6 +18,82 @@ use std::{
     time::Duration,
 };
 
+// A single-queue pair has one owner per direction, or one for both.
+// With multiple queue pairs, each worker owns a queue on all four ports.
+#[derive(Clone, Copy, Debug)]
+struct Layout {
+    workers: usize,
+    queues: u16,
+}
+impl Layout {
+    fn new(count: usize) -> Result<Self> {
+        ensure!(count > 0, "empty CPU pool");
+        // Both backends share the TAP limit. Each PMD can lower it.
+        let workers = count.min(64);
+        Ok(Self {
+            workers,
+            queues: workers as u16,
+        })
+    }
+
+    fn reduce(self, supported: u16) -> Self {
+        assert!(self.queues > 1);
+        let queues = if (1..self.queues).contains(&supported) {
+            supported
+        } else {
+            self.queues.div_ceil(2)
+        };
+        Self {
+            queues,
+            workers: usize::from(queues.max(2)),
+        }
+    }
+
+    fn assignment(self, owner: usize) -> (u16, std::ops::Range<usize>) {
+        assert!(owner < self.workers);
+        if self.queues == 1 && self.workers == 2 {
+            (0, owner..owner + 1)
+        } else {
+            (owner as u16, 0..2)
+        }
+    }
+}
+
+// Ring pages live outside the EAL heap. Reserve room for the control plane,
+// maps and worker stacks before sizing the four 2048-byte RX/TX rings per
+// queue. Actual allocations are also constrained by RLIMIT_AS and systemd.
+#[derive(Clone, Copy)]
+struct Budget {
+    mib: u64,
+    eal: u64,
+    reserve: u64,
+}
+impl Budget {
+    fn new(bytes: u64, sessions: u32) -> Result<Self> {
+        let mib = bytes >> 20;
+        let reserve = 64 + u64::from(sessions).div_ceil(1024);
+        let eal = if mib >= reserve + 224 { 128 } else { 64 };
+        ensure!(
+            mib >= reserve + eal + 8,
+            "insufficient memory for base DPDK configuration ({mib} MiB budget)"
+        );
+        Ok(Self { mib, eal, reserve })
+    }
+    fn frames(self, layout: Layout, packet: bool) -> Option<u16> {
+        let spare = self
+            .mib
+            .checked_sub(self.eal + self.reserve + 4 * layout.workers as u64)?;
+        if !packet {
+            return Some(0);
+        }
+        let q = u64::from(layout.queues);
+        [4096u16, 2048, 1024, 512, 256].into_iter().find(|&n| {
+            let total = q * u64::from(n);
+            total <= 16384 && total <= spare * 128
+        })
+    }
+}
+
 type Neighbors = HashMap<(usize, u8, [u32; 4]), [u8; 6]>;
 #[derive(Deserialize, PartialEq, Clone)]
 #[serde(deny_unknown_fields)]
@@ -194,7 +270,31 @@ pub(crate) fn run(
     let names = [r.lan.clone(), r.wan.clone()];
     ensure!(r.enabled, "routing required");
     let pool = cfg.cpus()?;
-    let dual = pool.len() >= 2;
+    let mut layout = Layout::new(pool.len())?;
+    let budget = Budget::new(crate::memory::address_limit()?, r.conntrack.sessions)?;
+    while budget
+        .frames(layout, ports.backend == Backend::AfPacket)
+        .is_none()
+    {
+        ensure!(
+            layout.queues > 1,
+            "insufficient memory for base DPDK queues"
+        );
+        layout = layout.reduce(layout.queues - 1);
+    }
+    let cpus: Vec<_> = pool.iter().copied().collect();
+    if layout.queues > 1 {
+        ensure!(
+            cpus.iter()
+                .all(|&cpu| (cpu as usize) < libc::CPU_SETSIZE as usize),
+            "CPU index exceeds affinity mask size"
+        );
+    }
+    eprintln!(
+        "DPDK requested queues={} budget={} MiB",
+        pool.len(),
+        budget.mib
+    );
     info!("DPDK effective CPU pool {pool:?} scheduler=Linux");
     ensure!(
         ports.wire[0] != ports.wire[1] && mac(&ports.mac[0]) != mac(&ports.mac[1]),
@@ -249,28 +349,41 @@ pub(crate) fn run(
     let handle = thread::Builder::new()
         .name("rr-dpdk".into())
         .spawn(move || -> Result<()> {
-            let dev = io::Device::open(&ports, &taps, &pool)?;
-            tx.send(())
+            let (dev, layout) = io::Device::open(&ports, &taps, &pool, layout, budget)?;
+            tx.send(layout)
                 .map_err(|_| anyhow::anyhow!("control startup cancelled"))?;
             let mut jobs = ready.recv()?.into_iter();
             let first = jobs.next().context("missing LAN job")?;
-            if dual {
-                let second = jobs.next().context("missing WAN job")?;
-                thread::scope(|scope| -> Result<()> {
-                    let peer = thread::Builder::new()
-                        .name("rr-dpdk-wan".into())
-                        .spawn_scoped(scope, || dev.secondary(second))?;
-                    let primary = dev.poll(first);
-                    let other = peer.join().expect("WAN panic");
-                    primary.and(other)
-                })
-            } else {
-                dev.poll(first)
-            }
+            thread::scope(|scope| -> Result<()> {
+                let mut peers = Vec::new();
+                for job in jobs {
+                    let name = if layout.queues == 1 {
+                        "rr-dpdk-wan".into()
+                    } else {
+                        format!("rr-dpdk-{}", job.owner)
+                    };
+                    let device = &dev;
+                    match thread::Builder::new()
+                        .name(name)
+                        .spawn_scoped(scope, move || device.secondary(job))
+                    {
+                        Ok(peer) => peers.push(peer),
+                        Err(error) => {
+                            first.stop.store(true, Ordering::Release);
+                            return Err(error).context("start queue worker");
+                        }
+                    }
+                }
+                let mut result = dev.poll(first);
+                for peer in peers {
+                    result = result.and(peer.join().expect("DPDK worker panic"));
+                }
+                result
+            })
         })?;
-    if rx.recv().is_err() {
+    let Ok(layout) = rx.recv() else {
         return handle.join().expect("DPDK initialization panic");
-    }
+    };
     let stop = std::sync::Arc::new(AtomicBool::new(false));
     let control = (|| -> Result<()> {
         let r = &cfg.routing;
@@ -283,31 +396,50 @@ pub(crate) fn run(
         let indices = [r.index(&names[0])?, r.index(&names[1])?];
         ensure!(!rt.fast.retry_links, "host links not ready");
         let mut senders = Vec::new();
+        let (started, workers_ready) = mpsc::channel();
         let mut jobs = Vec::new();
-        let locks = dual.then(|| {
+        let locks = (layout.workers > 1).then(|| {
             std::sync::Arc::new(
                 (0..4096)
                     .map(|_| std::sync::Mutex::new(()))
                     .collect::<Vec<_>>(),
             )
         });
-        for side in 0..=usize::from(dual) {
+        for (owner, &cpu) in cpus.iter().take(layout.workers).enumerate() {
             let (send, updates) = mpsc::sync_channel(4);
             senders.push(send);
             let engine = forward::Engine::open(&rt.fast, r.wan_out().id, indices, locks.clone())?;
-            let sides = if dual { side..side + 1 } else { 0..2 };
+            let (queue, sides) = layout.assignment(owner);
             jobs.push(io::Job {
+                started: started.clone(),
                 engine,
                 revision: rt.fast.revision.clone(),
+                owner,
+                queue,
+                cpu: (layout.queues > 1).then_some(cpu),
                 sides,
                 updates,
                 stop: stop.clone(),
             });
         }
+        drop(started);
         start
             .send(jobs)
             .map_err(|_| anyhow::anyhow!("DPDK setup"))?;
-        eprintln!("READY DPDK backend={backend:?} workers={}", senders.len());
+        for _ in 0..layout.workers {
+            workers_ready
+                .recv_timeout(Duration::from_secs(5))
+                .context("queue worker startup failed")?;
+        }
+        ensure!(
+            !stop.load(Ordering::Acquire),
+            "worker stopped during startup"
+        );
+        eprintln!(
+            "READY DPDK backend={backend:?} workers={} queues={}",
+            senders.len(),
+            layout.queues
+        );
         let mut count = 0u64;
         let mut balancer = irq::Balancer::new();
         while !handle.is_finished() && !SHUTDOWN.load(Ordering::Relaxed) {
@@ -337,6 +469,39 @@ pub(crate) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn every_queue_has_one_owner_in_each_direction() {
+        assert!(Layout::new(0).is_err());
+        for n in 1..=128 {
+            let mut plan = Layout::new(n).unwrap();
+            assert_eq!(plan.workers, n.min(64));
+            assert_eq!(usize::from(plan.queues), n.min(64));
+            loop {
+                let mut seen = vec![[0usize; 2]; usize::from(plan.queues)];
+                for owner in 0..plan.workers {
+                    let (queue, sides) = plan.assignment(owner);
+                    for i in sides {
+                        seen[usize::from(queue)][i] += 1;
+                    }
+                }
+                assert!(seen.iter().all(|v| v == &[1, 1]));
+                if plan.queues == 1 {
+                    break;
+                }
+                plan = plan.reduce(plan.queues - 1);
+            }
+        }
+    }
+    #[test]
+    fn ring_budget() {
+        let plan = Layout::new(4).unwrap();
+        let budget = |mib: u64| Budget::new(mib << 20, 65536).unwrap();
+        assert_eq!(budget(4096).frames(plan, true), Some(4096));
+        assert_eq!(budget(256).frames(plan, true), Some(1024));
+        assert_eq!(budget(202).frames(plan, true), None);
+        assert_eq!(budget(202).frames(plan.reduce(1), true), Some(256));
+        assert!(Budget::new(180 << 20, 65536).is_err());
+    }
     #[test]
     fn port_syntax() {
         assert!(pci("0000:01:00.0"));
