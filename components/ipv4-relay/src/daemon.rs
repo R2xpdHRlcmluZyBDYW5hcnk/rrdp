@@ -156,7 +156,17 @@ impl Daemon {
         })
     }
 
+    pub fn start(&mut self) -> Result<()> {
+        self.configure(true)?;
+        self.retry_io(Instant::now());
+        Ok(())
+    }
+
     pub fn reload(&mut self) -> Result<()> {
+        self.configure(false)
+    }
+
+    fn configure(&mut self, startup: bool) -> Result<()> {
         let config::Config { global, interfaces } = config::read(&self.config_path)?;
         let links = self.kernel.links().context("list interfaces")?;
         let mut names = HashSet::new();
@@ -218,11 +228,15 @@ impl Daemon {
                 .is_some_and(|old| old.info.same_service(&iface.info) && old.listeners.is_some());
             if iface.info.running && iface.info.enabled && !reuse {
                 self.generation += 1;
-                iface.listeners = Some(
-                    Listeners::open(&iface.info, self.generation).with_context(|| {
-                        format!("DHCPv4 socket on {}:{SERVER_PORT}", iface.info.device)
-                    })?,
-                );
+                match Listeners::open(&iface.info, self.generation) {
+                    Ok(sockets) => iface.listeners = Some(sockets),
+                    Err(e) if startup => warn!("Waiting for DHCPv4 on {}: {e}", iface.info.device),
+                    Err(e) => {
+                        return Err(e).with_context(|| {
+                            format!("DHCPv4 socket on {}:{SERVER_PORT}", iface.info.device)
+                        });
+                    }
+                }
             }
         }
 
@@ -337,12 +351,8 @@ impl Daemon {
     // TAP link-up can precede the broker's listen(). A failed registration
     // then has no socket to poll and may never receive another link event.
     fn retry_io(&mut self, now: Instant) {
-        if std::env::var_os("RELAY_IO_SOCKET").is_none() {
-            return;
-        }
         let missing = |iface: &Interface| {
             iface.info.enabled
-                && iface.info.running
                 && iface
                     .listeners
                     .as_ref()
@@ -350,24 +360,22 @@ impl Daemon {
         };
         if self.retry_io_at.is_some_and(|at| now >= at) {
             self.retry_io_at = None;
-            let mut restored = false;
-            for iface in self.interfaces.values_mut().filter(|iface| missing(iface)) {
-                if let Some(listeners) = &mut iface.listeners {
-                    listeners.client = upstream_client_socket(&iface.info.device);
-                } else {
-                    self.generation += 1;
-                    match Listeners::open(&iface.info, self.generation) {
-                        Ok(listeners) => {
-                            iface.listeners = Some(listeners);
-                            iface.info.configure_arp(true);
-                            restored = true;
+            // Re-read kernel state even if the link-up event was missed. Do
+            // not open a channel using a stale ifindex or an unapproved name.
+            match self.kernel.links() {
+                Ok(links) => {
+                    for link in links {
+                        if link.running
+                            && self
+                                .interfaces
+                                .values()
+                                .any(|i| missing(i) && i.info.device == link.name)
+                        {
+                            self.link_event(link, false);
                         }
-                        Err(e) => debug!("relay retry on {}: {e}", iface.info.device),
                     }
                 }
-            }
-            if restored {
-                self.reconcile_mirrors();
+                Err(err) => debug!("interface retry: {err}"),
             }
         }
         if self.interfaces.values().any(missing) {
@@ -662,7 +670,19 @@ impl Daemon {
             return;
         }
         if !removed && previous.index == link.index && previous.running == link.running {
-            return;
+            if !link.running || !previous.enabled {
+                return;
+            }
+            if let Some(listeners) = self
+                .interfaces
+                .get_mut(&name)
+                .and_then(|i| i.listeners.as_mut())
+            {
+                if previous.upstream && listeners.client.is_none() {
+                    listeners.client = upstream_client_socket(&previous.device);
+                }
+                return;
+            }
         }
         let replaced = removed || previous.index != link.index;
         if replaced || !link.running {

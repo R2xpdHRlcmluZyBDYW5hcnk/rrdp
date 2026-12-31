@@ -48,6 +48,18 @@ prove("a ready broker clears a due retry", bounds + [pending, broker, due >= 0, 
 prove("disabled and connected relay interfaces do not retry",
       bounds + [Or(Not(enabled), listening)], Or(attempt, deadline != -1))
 
+# Port readiness is checked on every iteration before the mutation phase.
+# -1 means conflict, 0 absent, 1 verified. A retry has no terminal counter.
+lan, wan, retries = Ints("lan_state wan_state retries")
+ports = [lan >= -1, lan <= 1, wan >= -1, wan <= 1, retries >= 0]
+invalid = Or(lan < 0, wan < 0)
+waiting = And(Not(invalid), Or(lan == 0, wan == 0))
+activate = And(Not(invalid), Not(waiting))
+prove("a conflict cannot activate or wait", ports + [invalid], Or(waiting, activate))
+prove("both ports verified before mutation", ports + [activate], Or(lan != 1, wan != 1))
+prove("any retry count permits continued waiting", ports + [Not(invalid), Or(wan == 0, lan == 0)],
+      Not(waiting))
+
 # One logical owner for each side. Linux may schedule each on any CPU.
 a, b, q, cpu_a, cpu_b = Ints("a b q cpu_a cpu_b")
 sides = [a >= 0, a < 2, b >= 0, b < 2, a != b]

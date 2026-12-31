@@ -45,6 +45,10 @@ fn summary(picks: &[u32]) -> BTreeMap<u32, usize> {
 }
 
 fn notify_guard() -> Result<()> {
+    notify_service(b"READY=1\nSTATUS=Network configuration may proceed")
+}
+
+fn notify_service(message: &[u8]) -> Result<()> {
     use std::os::linux::net::SocketAddrExt;
     use std::os::unix::net::{SocketAddr, UnixDatagram};
     if let Some(name) = env::var_os("NOTIFY_SOCKET") {
@@ -53,7 +57,7 @@ fn notify_guard() -> Result<()> {
         } else {
             SocketAddr::from_pathname(name)?
         };
-        UnixDatagram::unbound()?.send_to_addr(b"READY=1", &addr)?;
+        UnixDatagram::unbound()?.send_to_addr(message, &addr)?;
     }
     Ok(())
 }

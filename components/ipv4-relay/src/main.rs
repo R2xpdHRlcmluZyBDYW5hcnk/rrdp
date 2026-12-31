@@ -147,7 +147,7 @@ fn main() -> ExitCode {
             return ExitCode::from(4);
         }
     };
-    if let Err(err) = relay.reload() {
+    if let Err(err) = relay.start() {
         error!("Unable to load relay configuration: {err:#}");
         return ExitCode::from(2);
     }

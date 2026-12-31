@@ -218,7 +218,17 @@ impl Daemon {
         })
     }
 
+    pub fn start(&mut self) -> Result<()> {
+        self.configure(true)?;
+        self.retry_io(Instant::now());
+        Ok(())
+    }
+
     pub fn reload(&mut self) -> Result<()> {
+        self.configure(false)
+    }
+
+    fn configure(&mut self, startup: bool) -> Result<()> {
         let config::Config { global, interfaces } = config::read(&self.config_path)?;
         let have_lan = interfaces.values().any(|value| {
             !value
@@ -233,6 +243,7 @@ impl Daemon {
             .map(|link| (link.name.clone(), link))
             .collect();
         let mut used = HashSet::new();
+        let mut names = HashSet::new();
         let mut next = BTreeMap::new();
         for (name, entry) in interfaces {
             let entry = entry.unwrap_or_default();
@@ -244,19 +255,32 @@ impl Daemon {
                 config::valid_ifname(&device),
                 "interface {name:?} has an invalid or missing ifname"
             );
-            let link = links
-                .get(&device)
-                .with_context(|| format!("interface {name:?} ({device}) not found"))?
-                .clone();
             ensure!(
-                used.insert(link.index),
+                names.insert(device.clone()),
+                "device {device:?} assigned more than once"
+            );
+            let link = match links.get(&device) {
+                Some(link) => link.clone(),
+                None if startup => Link {
+                    name: device.clone(),
+                    index: 0,
+                    running: false,
+                    mac: None,
+                },
+                None => anyhow::bail!("interface {name:?} ({device}) not found"),
+            };
+            ensure!(
+                link.index == 0 || used.insert(link.index),
                 "device {device:?} assigned more than once"
             );
             let upstream = entry.master.unwrap_or(false);
-            let addresses = self
-                .kernel
-                .addresses(link.index)
-                .with_context(|| format!("list addresses on {device}"))?;
+            let addresses = if link.index == 0 {
+                Vec::new()
+            } else {
+                self.kernel
+                    .addresses(link.index)
+                    .with_context(|| format!("list addresses on {device}"))?
+            };
             next.insert(
                 name,
                 Interface {
@@ -281,16 +305,21 @@ impl Daemon {
                 .is_some_and(|old| old.same_link(iface) && old.listeners.is_some());
             if iface.enabled && iface.link.running && !reusable {
                 self.generation += 1;
-                iface.listeners = Some(
-                    Listeners::open(
-                        &iface.link.name,
-                        iface.link.index,
-                        iface.upstream,
-                        self.generation,
-                    )
-                    .with_context(|| format!("open relay on {}", iface.link.name))?,
-                );
-                iface.start_soliciting();
+                match Listeners::open(
+                    &iface.link.name,
+                    iface.link.index,
+                    iface.upstream,
+                    self.generation,
+                ) {
+                    Ok(sockets) => {
+                        iface.listeners = Some(sockets);
+                        iface.start_soliciting();
+                    }
+                    Err(e) if startup => warn!("Waiting for relay on {}: {e:#}", iface.link.name),
+                    Err(e) => {
+                        return Err(e).with_context(|| format!("open relay on {}", iface.link.name));
+                    }
+                }
             }
         }
 
@@ -653,22 +682,25 @@ impl Daemon {
     // TAP link-up can precede the broker's listen(). A failed registration
     // then has no socket to poll and may never receive another link event.
     fn retry_io(&mut self, now: Instant) {
-        if std::env::var_os("RELAY_IO_SOCKET").is_none() {
-            return;
-        }
-        let missing =
-            |iface: &Interface| iface.enabled && iface.link.running && iface.listeners.is_none();
+        let missing = |iface: &Interface| iface.enabled && iface.listeners.is_none();
         if self.retry_io_at.is_some_and(|at| now >= at) {
             self.retry_io_at = None;
-            let links: Vec<_> = self
-                .interfaces
-                .values()
-                .filter(|iface| missing(iface))
-                .map(|iface| iface.link.clone())
-                .collect();
-            for link in links {
-                // Reuse the normal link-up path, including RS and mirror seeding.
-                self.link_event(link, false);
+            // Re-read kernel state even if the link-up event was missed. Do
+            // not open a channel using a stale ifindex or an unapproved name.
+            match self.kernel.links() {
+                Ok(links) => {
+                    for link in links {
+                        if link.running
+                            && self
+                                .interfaces
+                                .values()
+                                .any(|i| missing(i) && i.link.name == link.name)
+                        {
+                            self.link_event(link, false);
+                        }
+                    }
+                }
+                Err(err) => debug!("interface retry: {err}"),
             }
         }
         if self.interfaces.values().any(missing) {

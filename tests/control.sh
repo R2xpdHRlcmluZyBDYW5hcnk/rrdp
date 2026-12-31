@@ -34,14 +34,27 @@ if [[ ${CHECK_RELAY_LIFETIME:-0} == 1 ]];then
     done
     echo 'dual-stack forwarding without relays and after individual relay loss PASS'
 fi
-registrations=$(grep -c 'I/O registered' /run/log || :)
-"$RELAY4" -f -c /run/relay.json >/run/relay4.log 2>&1 &
-r4=$!
-"$RELAY6" -f -c /run/relay.json >/run/relay6.log 2>&1 &
-r6=$!
-sleep .8
-kill -0 "$r4" "$r6"
-test "$(grep -c 'I/O registered' /run/log)" -ge "$((registrations + 11))"
+registered_channels() {
+    ss -xapH | awk -v id="pid=$rpid," 'index($0,id) && $1=="u_seq" && /ESTAB/ {n++}END{print n+0}'
+}
+if [[ ${CHECK_WAIT_PORTS:-0} == 1 ]]; then
+    r4=$early4
+    r6=$early6
+else
+    "$RELAY4" -f -c /run/relay.json >/run/relay4.log 2>&1 &
+    r4=$!
+    "$RELAY6" -f -c /run/relay.json >/run/relay6.log 2>&1 &
+    r6=$!
+fi
+wait_for_channels() {
+    for i in {1..140}; do
+        for pid in "$rpid" "$r4" "$r6"; do kill -0 "$pid"; done
+        if [[ $(registered_channels) == 11 ]]; then return 0; fi
+        sleep .05
+    done
+    return 1
+}
+wait_for_channels
 if [[ ${CHECK_REJOIN:-0} == 1 ]]; then
     # Exercise a broker outage with both relay processes still running.
     # Kernel mode also reproduces a link-up while the listener is absent.
@@ -66,15 +79,7 @@ if [[ ${CHECK_REJOIN:-0} == 1 ]]; then
     done
     configure_lab_ports
     for i in 1 2; do ip -6 addr replace fe80::$i:1/64 dev eth$i nodad; done
-    registered_channels() {
-        ss -xapH | awk -v id="pid=$rpid," 'index($0,id) && $1=="u_seq" && /ESTAB/ {n++}END{print n+0}'
-    }
-    for i in {1..140}; do
-        for pid in "$rpid" "$r4" "$r6"; do kill -0 "$pid"; done
-        [[ $(registered_channels) == 11 ]] && break
-        sleep .05
-    done
-    [[ $(registered_channels) == 11 ]]
+    wait_for_channels
     echo 'Both relays rejoined with 11 channels after rrdp restart PASS'
 fi
 ip netns exec ns2 python3 tests/relay.py server &

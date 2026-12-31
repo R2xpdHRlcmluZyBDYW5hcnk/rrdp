@@ -2,7 +2,7 @@
 # Stop, restart and activation must be independent in both package families.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-units=(rrdp.service examples/relay-io.conf)
+units=(rrdp.service examples/relay-io.conf examples/relay-io-v6.conf)
 for name in ipv4-relay ipv6-relay; do
     units+=("components/$name/$name.service")
 done
@@ -16,4 +16,7 @@ awk '
     }
     END {exit bad}
 ' "${units[@]}"
-grep -qx 'After=rrdp.service' examples/relay-io.conf
+for f in examples/relay-io{,-v6}.conf; do
+    grep -qx 'After=rrdp.service' "$f"
+    if grep -q '^ExecStartPre=.*exit 1' "$f"; then echo "bounded broker wait in $f" >&2; exit 1; fi
+done

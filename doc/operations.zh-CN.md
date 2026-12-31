@@ -30,7 +30,9 @@ rrdp plan /etc/rrdp/config.toml
 
 [AF_PACKET](../examples/ports.toml) 和 [PCI](../examples/ports-pci.toml) 样例都按 LAN、WAN 的顺序排列。选择一份作为 `/etc/rrdp/ports.toml` 并替换示例值。切换网卡归属可能断开 SSH，切换前需准备恢复通道，保存接口名、MAC、网络配置、路由、卸载设置和过滤器。
 
-* **AF_PACKET** 保留 r8169。设置 `prepare_pci` 时，服务最多等待 25 秒，核对设备身份后对未启用且无地址的网卡改名，在启用网口前安装入口隔离。已准备的物理口可以复用。省略此项时需要外部完成准备。物理口 MTU 为 1500，无上层 master 和 IP 地址，关闭 GRO 和 IPv6 自动地址生成，接收全部组播，WAN 额外启用混杂模式。clsact 入口仅安装 `matchall skip_hw action drop`，防止 Linux 重复收到报文。
+物理网口缺失时，服务每两秒重新检查两个设备，并向 systemd 延长启动等待时间。没有重试次数上限，物理口一直缺失可能使网络启动一直等待。设备身份不符、名称冲突、端口占用或配置错误仍会导致启动失败。
+
+* **AF_PACKET** 保留 r8169。设置 `prepare_pci` 时，服务核对设备身份后对未启用且无地址的网卡改名，在启用网口前安装入口隔离。已准备的物理口可以复用。省略此项时需要外部完成准备。物理口 MTU 为 1500，无上层 master 和 IP 地址，关闭 GRO 和 IPv6 自动地址生成，接收全部组播，WAN 额外启用混杂模式。clsact 入口仅安装 `matchall skip_hw action drop`，防止 Linux 重复收到报文。
 * **PCI** 需要两块预先绑定 `uio_pci_generic` 的 RTL8125、DMA 缓存一致性、物理地址模式和挂载于 `/dev/hugepages` 的大页。EAL 请求 128 MiB。UIO 没有 DMA 隔离，ARM64 上此路径仍属实验功能。rrdp 不切换 PCI 驱动，也不依赖 DKMS。
 
 AF_PACKET 开机准备需要提前提供 `tun`、`sch_ingress`、`cls_matchall` 和 `act_gact`。NetworkManager 忽略物理口，按接口名及驱动 `tun` 匹配并自动连接逻辑 LAN 和 WAN。配置 `tun.mode=tap`、`tun.pi=yes`、`tun.multi-queue=yes`、`tun.vnet-hdr=no`，对相应设备设置 `keep-configuration=no`。关闭旧以太网配置的自动连接，保留 LAN 地址、WAN DHCP 客户端标识、IPv6 设置和路由优先级。DHCP 续租及路由通告仍由网络管理器处理。
@@ -56,6 +58,6 @@ AF_PACKET 开机准备需要提前提供 `tun`、`sch_ingress`、`cls_matchall` 
 
 ## 中继服务
 
-IPv4 和 IPv6 中继各有独立服务及 JSON 文件。按需安装相应软件包，对照 `RELAY-SHA256SUMS` 校验，在启用前完成配置。独立模式下各自打开套接字。委托模式需要启用 `routing.relay_io.enabled`，将 [IPv4 覆盖配置](../examples/relay-io.conf) 或 [IPv6 覆盖配置](../examples/relay-io-v6.conf) 分别安装到 `/etc/systemd/system/ipv4-relay.service.d/rrdp.conf` 或 `/etc/systemd/system/ipv6-relay.service.d/rrdp.conf`。环境变量与启动检查中的套接字名须一致。保留 `EnvironmentFile=/etc/rrdp/relay.env` 校验服务端 UID。修改单元后运行 `systemctl daemon-reload`。
+IPv4 和 IPv6 中继各有独立服务及 JSON 文件。按需安装相应软件包，对照 `RELAY-SHA256SUMS` 校验，在启用前完成配置。独立模式下各自打开套接字。委托模式需要启用 `routing.relay_io.enabled`，将 [IPv4 覆盖配置](../examples/relay-io.conf) 或 [IPv6 覆盖配置](../examples/relay-io-v6.conf) 分别安装到 `/etc/systemd/system/ipv4-relay.service.d/rrdp.conf` 或 `/etc/systemd/system/ipv6-relay.service.d/rrdp.conf`。环境变量中的套接字名须与主配置一致。旧覆盖文件中若有等待套接字 60 秒后退出的脚本，需移除该项。保留 `EnvironmentFile=/etc/rrdp/relay.env` 校验服务端 UID。修改单元后运行 `systemctl daemon-reload`。
 
-`After=rrdp.service` 只约束同时启动时的顺序。两个中继分别管理。即使都未启动，rrdp 也能启动并转发。在委托模式下，IPv4 中继 0.2.9 和 IPv6 中继 0.3.8 会对已启用接口上缺失的注册每两秒重试一次。IPv6 中继重连后会重新发送路由器请求。更新中继程序后，分别重启一次中继服务以加载新版。重建 TAP 后还需确认绑定旧接口的其他客户端已重新连接。中继 JSON 文件由各自服务的重载命令处理。
+`After=rrdp.service` 只约束同时启动时的顺序。两个中继分别管理。即使都未启动，rrdp 也能启动并转发。IPv4 中继 0.2.9 和 IPv6 中继 0.3.8 从启动起每两秒复查缺失接口并重试未建立的监听，不限制重试次数。委托模式始终校验服务端 UID，不会退回原始套接字模式。IPv6 中继重连后会重新发送路由器请求。更新中继程序后，分别重启一次中继服务以加载新版。重建 TAP 后还需确认绑定旧接口的其他客户端已重新连接。中继 JSON 文件由各自服务的重载命令处理。

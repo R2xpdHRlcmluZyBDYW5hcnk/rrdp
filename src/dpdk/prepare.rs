@@ -2,13 +2,7 @@
 use super::{check_capture, iface, mac, pci, Ports};
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
-use std::{
-    fs,
-    path::Path,
-    process::Command,
-    thread,
-    time::{Duration, Instant},
-};
+use std::{fs, path::Path, process::Command, thread, time::Duration};
 
 fn run(program: &str, args: &[&str]) -> Result<Vec<u8>> {
     let out = Command::new(program)
@@ -49,6 +43,27 @@ fn slot(name: &str, device: &str) -> Result<()> {
     Ok(())
 }
 
+// Only absence is transient. Inspect both devices on every pass so a
+// conflict on one port is reported even if the other never appears.
+pub(super) fn wait(mut inspect: impl FnMut(usize) -> Result<bool>) -> Result<()> {
+    let mut previous = [true; 2];
+    loop {
+        let present = [inspect(0)?, inspect(1)?];
+        if present == [true; 2] {
+            return Ok(());
+        }
+        if present != previous {
+            eprintln!(
+                "Waiting for DPDK devices (present: LAN={} WAN={})",
+                present[0], present[1]
+            );
+            previous = present;
+        }
+        crate::notify_service(b"EXTEND_TIMEOUT_USEC=30000000\nSTATUS=Waiting for DPDK devices")?;
+        thread::sleep(Duration::from_secs(2));
+    }
+}
+
 pub(super) fn boot(names: &[String; 2], ports: &Ports, slots: &[String; 2]) -> Result<()> {
     ensure!(
         names[0] != names[1]
@@ -57,17 +72,16 @@ pub(super) fn boot(names: &[String; 2], ports: &Ports, slots: &[String; 2]) -> R
             && ports.mac.iter().all(|m| mac(m).is_some()),
         "invalid boot ports"
     );
-    let deadline = Instant::now() + Duration::from_secs(25);
     let mut ready = [false; 2];
     // Validate both ports before changing either. Never down an active NIC
     // or replace other traffic-control rules. A retry may find a renamed port.
-    for i in 0..2 {
+    wait(|i| {
+        ready[i] = false;
         let (logical, wire) = (&names[i], &ports.wire[i]);
-        while !present(wire)? && !present(logical)? {
-            ensure!(Instant::now() < deadline, "waiting for {logical}");
-            thread::sleep(Duration::from_millis(100));
-        }
         let renamed = present(wire)?;
+        if !renamed && !present(logical)? {
+            return Ok(false);
+        }
         ensure!(
             !renamed || !present(logical)?,
             "name collision on {logical}"
@@ -107,7 +121,8 @@ pub(super) fn boot(names: &[String; 2], ports: &Ports, slots: &[String; 2]) -> R
             }
         }
         ensure!(!up || ready[i], "refusing to take over active {dev}");
-    }
+        Ok(true)
+    })?;
     for i in 0..2 {
         let w = &ports.wire[i];
         if !ready[i] {

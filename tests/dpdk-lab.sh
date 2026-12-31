@@ -87,6 +87,19 @@ fi
 if [[ ${NAT:-0} == 1 ]];then
     sed -i '/^\[routing.outputs.uplink\]/,/^\[/s/^masquerade\([46]\) = false/masquerade\1 = true/;s/nat_port_min = 61000/nat_port_min = 40000/' /run/test.toml
 fi
+if [[ ${CHECK_WAIT_PORTS:-0} == 1 ]]; then
+    [[ $mode == dpdk && ${CHECK_BOOT:-0} == 1 && ${CHECK_PARTIAL:-0} == 0 && ${CHECK_RELAYS:-0} == 1 ]]
+    # Both relays start with neither the named interfaces nor the broker.
+    export RELAY_IO_SOCKET=rrdp.control
+    echo '{"interfaces":{"lan":{"ifname":"eth1"},"wan":{"ifname":"eth2","master":true}}}' >/run/early.json
+    "$RELAY4" -f -c /run/early.json >/run/early4.log 2>&1 &
+    early4=$!
+    "$RELAY6" -f -c /run/early.json >/run/early6.log 2>&1 &
+    early6=$!
+    sleep 3
+    kill -0 "$early4"
+    kill -0 "$early6"
+fi
 for tun in proxy0 gaming0; do ip tuntap add mode tun dev "$tun";ip link set "$tun" up;done
 for i in 1 2; do
     w=eth$i
@@ -137,8 +150,38 @@ EOF
             tc qdisc add dev wire2 clsact
         fi
     fi
+    if [[ ${CHECK_WAIT_PORTS:-0} == 1 ]]; then
+        ip link set eth2 name delayed2
+        export NOTIFY_SOCKET=/run/lab-notify
+        python3 - <<'PY' &
+import os, socket
+with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+    s.bind(os.environ["NOTIFY_SOCKET"])
+    s.settimeout(7)
+    count = 0
+    while True:
+        msg = s.recv(512)
+        if msg.startswith(b'READY=1'):
+            assert count >= 13
+            break
+        assert msg.startswith(b'EXTEND_TIMEOUT_USEC=30000000')
+        count += 1
+PY
+        notify=$!
+        for i in {1..60};do [[ -S $NOTIFY_SOCKET ]] && break; sleep .05;done
+    fi
     taskset -c "${POOL:-4-7}" "$bin" serve /run/test.toml >/run/log 2>&1 &
     rpid=$!
+    if [[ ${CHECK_WAIT_PORTS:-0} == 1 ]];then
+        unset NOTIFY_SOCKET
+        sleep 27
+        kill -0 "$rpid"
+        test -e /sys/class/net/eth1
+        test ! -e /sys/class/net/wire1
+        ip link set delayed2 name eth2
+        wait "$notify"
+        echo 'Delayed port, untouched peer and extended systemd startup PASS'
+    fi
     for i in {1..180};do grep -q 'DPDK ports ready' /run/log && break;kill -0 "$rpid";sleep .05;done
     grep -q 'DPDK ports ready' /run/log
     if [[ -z ${POLICY:-} ]]; then

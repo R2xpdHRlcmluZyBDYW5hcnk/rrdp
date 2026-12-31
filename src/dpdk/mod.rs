@@ -207,7 +207,7 @@ pub(crate) fn run(
         );
         prepare::boot(&names, &ports, slots)?;
     }
-    for i in 0..2 {
+    prepare::wait(|i| {
         let w = &ports.wire[i];
         ensure!(mac(&ports.mac[i]).is_some(), "invalid MAC");
         ensure!(
@@ -216,10 +216,16 @@ pub(crate) fn run(
             names[i]
         );
         if ports.backend == Backend::AfPacket {
+            if !Path::new("/sys/class/net").join(w).try_exists()? {
+                return Ok(false);
+            }
             check_capture(w, &ports.mac[i])?;
         } else {
             ensure!(pci(w), "invalid PCI address");
             let d = Path::new("/sys/bus/pci/devices").join(w);
+            if !d.try_exists()? {
+                return Ok(false);
+            }
             let driver = std::fs::read_link(d.join("driver"))?;
             ensure!(
                 driver.ends_with("uio_pci_generic")
@@ -228,7 +234,8 @@ pub(crate) fn run(
                 "require pre-bound RTL8125"
             );
         }
-    }
+        Ok(true)
+    })?;
     for sig in [libc::SIGTERM, libc::SIGINT] {
         ensure!(
             unsafe { libc::signal(sig, shutdown as *const () as libc::sighandler_t) }
