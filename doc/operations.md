@@ -10,6 +10,8 @@ The service runs as `rrdp` with `NoNewPrivileges=yes` and capabilities for netwo
 
 On SELinux systems the installer uses `semodule` and `restorecon` to load `/usr/share/selinux/packages/rrdp.cil` and label files. The policy targets Debian’s default policy. Check for `rrdp_t` with `ps -eZ` and inspect AVC denials after startup. The package ships without a permissive exception. The default relay socket context is empty.
 
+The GeoIP downloader uses the system CA bundle and resolver. If the service logs curl error 77, check that `ca-certificates` is installed and inspect AVC denials for `rrdp_t`. The module allows directory traversal for `cert_t` and read-only access to files labeled `cert_t` or `net_conf_t`. A failed update keeps the previous database.
+
 On SELinux hosts the installer derives labels from the physical RX queues present at installation. Only their `rps_cpus` files receive the `rrdp_rps_t` label. The daemon retains read-only access to ordinary `sysfs_t` files. After replacing or renaming a NIC or adding queues, rerun `/usr/libexec/rrdp/configure-service` as root to refresh the local paths. No service restart is needed to refresh labels.
 
 ## Choose a packet path

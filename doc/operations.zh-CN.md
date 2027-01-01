@@ -10,6 +10,8 @@
 
 启用 SELinux 时，安装脚本通过 `semodule` 加载 `/usr/share/selinux/packages/rrdp.cil`，用 `restorecon` 恢复文件标签。模块面向 Debian default 策略。启动后通过 `ps -eZ` 检查进程域 `rrdp_t`，并查看 AVC 拒绝记录。发行包不带 permissive 例外。默认中继套接字上下文为空。
 
+GeoIP 下载使用系统 CA 证书和域名解析配置。服务日志出现 curl 错误 77 时，请确认已安装 `ca-certificates`，并检查 `rrdp_t` 的 AVC 拒绝记录。策略允许服务穿过 `cert_t` 目录，并以只读方式访问标记为 `cert_t` 或 `net_conf_t` 的文件。更新失败时保留原数据库。
+
 在 SELinux 系统上，安装程序按当前物理网卡的接收队列生成本机策略，只给这些队列的 `rps_cpus` 文件设置 `rrdp_rps_t` 标签。服务对普通 `sysfs_t` 文件仍只有读取权限。更换或重命名网卡、增加队列后，以 root 运行 `/usr/libexec/rrdp/configure-service` 刷新本机路径。刷新标签无需重启服务。
 
 ## 选择转发模式

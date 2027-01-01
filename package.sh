@@ -55,7 +55,7 @@ Architecture: $deb
 Maintainer: rrdp maintainers <maintainers@example.org>
 Section: net
 Priority: optional
-Depends: libc6 (>= 2.34), libgcc-s1, libbpf1 (>= 1.4), libnuma1, systemd, iproute2, ethtool, curl, coreutils
+Depends: libc6 (>= 2.34), libgcc-s1, libbpf1 (>= 1.4), libnuma1, systemd, iproute2, ethtool, curl, ca-certificates, coreutils
 Recommends: policycoreutils
 Description: Rust dual-stack policy routing with DPDK 26.11 ($level, Linux 6.12+)
  Review /etc/rrdp/config.toml before enabling the service.

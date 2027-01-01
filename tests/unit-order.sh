@@ -3,6 +3,14 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 bash tests/rps-policy.sh
+# GeoIP downloads use the system CA bundle and resolver in the service domain.
+diff -u - <(grep -E '^\(allow rrdp_t (cert_t|net_conf_t|tls_privkey_t) ' packaging/rrdp.cil | LC_ALL=C sort) <<'EOF'
+(allow rrdp_t cert_t (dir (search)))
+(allow rrdp_t cert_t (file (getattr open read)))
+(allow rrdp_t net_conf_t (file (getattr open read)))
+EOF
+grep -q '^Depends: .*ca-certificates' package.sh
+grep -q '^Requires: .*ca-certificates' packaging/rrdp.spec
 grep -qx 'UnsetEnvironment=JOURNAL_STREAM' rrdp.service
 grep -qx 'MemoryMax=50%' rrdp.service
 grep -qx 'MemoryHigh=45%' rrdp.service

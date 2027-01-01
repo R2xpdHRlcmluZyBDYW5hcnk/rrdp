@@ -54,6 +54,11 @@
 (allow rrdp_t dhcpc_port_t (udp_socket (name_bind)))
 (allow rrdp_t http_port_t (tcp_socket (name_connect)))
 (allow rrdp_t dns_port_t (tcp_socket (name_connect)))
+;; The GeoIP worker runs curl in rrdp_t. Debian labels the CA bundle
+;; and resolver files separately from ordinary configuration in etc_t.
+(allow rrdp_t cert_t (dir (search)))
+(allow rrdp_t cert_t (file (getattr open read)))
+(allow rrdp_t net_conf_t (file (getattr open read)))
 (allow rrdp_t null_device_t (chr_file (getattr open read write ioctl)))
 (allow rrdp_t urandom_device_t (chr_file (getattr open read ioctl)))
 (allow rrdp_t random_device_t (chr_file (getattr open read ioctl)))

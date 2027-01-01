@@ -8,7 +8,7 @@ Requires: libbpf >= 1.4
 Requires: glibc >= 2.34
 Requires: libgcc
 Requires: numactl-libs
-Requires: iproute, ethtool, curl, coreutils
+Requires: iproute, ethtool, curl, ca-certificates, coreutils
 AutoReqProv: no
 %global debug_package %{nil}
 %global _build_id_links none
