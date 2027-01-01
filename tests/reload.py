@@ -1,4 +1,6 @@
 """Run inside the private router namespace of dpdk-lab.sh (Python 3.12+)."""
+import ctypes
+from itertools import count
 import os
 from pathlib import Path
 import socket
@@ -10,6 +12,7 @@ config = Path("/run/test.toml")
 base = config.read_text()
 ports = Path("/run/ports.toml")
 original = Path("/proc/self/ns/net")
+udp_ports = count(12000)
 assert original.readlink() != Path("/proc/1/ns/net").readlink()
 
 
@@ -68,6 +71,35 @@ def reload(text, expect="OK "):
     exchange(transit)
 
 
+def policy(*rows):
+    return base + "".join("\n[[routing.rules]]\n" + row.replace(",", "\n") + "\n" for row in rows)
+
+
+def local_socket(name):
+    assert ctypes.CDLL(None).prctl(15, name, 0, 0, 0) == 0
+    return socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+
+
+def send(sock, delivered, mark=0, dscp=0):
+    # Each destination port makes a fresh flow, even on the same socket.
+    with original.open("rb") as home, open("/run/netns/ns2", "rb") as target:
+        os.setns(target, os.CLONE_NEWNET)
+        try:
+            receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            receiver.bind(("10.2.0.2", next(udp_ports)))
+        finally:
+            os.setns(home.fileno(), os.CLONE_NEWNET)
+    with receiver:
+        receiver.settimeout(1 if delivered else 0.3)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, mark)
+        sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, dscp << 2)
+        sock.sendto(b"local", receiver.getsockname())
+        try:
+            assert receiver.recv(32) == b"local" and delivered
+        except TimeoutError:
+            assert not delivered
+
+
 before = identity()
 host = endpoint(0, "10.1.0.1", 2222)
 remote = endpoint(2, "10.2.0.2", 9431)
@@ -79,11 +111,18 @@ blocked = base + '\n[[routing.rules]]\nprotocol="tcp"\ndestination="*:9431"\nout
 reload(blocked)
 connect(remote, blocked=True)
 reload(base + "\n[invalid", "retained")
-reload(base.replace("sessions = 65536", "sessions = 65535"), "restart")
+reload(base.replace("sessions = 65536", "sessions = 65535"), "routing.conntrack")
 reload(base.replace("early=true", "early=false", 1), "early")
 reload(base + '\n[[routing.rules]]\ngeoip="geoip:missing"\noutput="direct"\n', "GeoIP")
-# This fails during staging, after some inactive filters have been written.
-reload(base + '\n[[routing.rules]]\nlocal=true\nprocess="newname"\noutput="direct"\n', "process")
+# Refuse the first socket hook after staging. Only mask the lab's private mount.
+assert Path("/proc/self/ns/mnt").readlink() != Path("/proc/1/ns/mnt").readlink()
+alpha = 'local=true,process="rr-alpha",output="block"'
+beta = 'local=true,process="rr-beta",output="block"'
+subprocess.run(["mount", "-t", "tmpfs", "tmpfs", "/sys/fs/cgroup"], check=True)
+try:
+    reload(policy(alpha), "attach socket hook")
+finally:
+    subprocess.run(["umount", "/sys/fs/cgroup"], check=True)
 if mode == "dpdk":
     old = ports.read_text()
     ports.write_text(old.replace("wire1", "other"))
@@ -92,6 +131,33 @@ if mode == "dpdk":
 connect(remote, blocked=True)
 reload(base)
 exchange(connect(remote))
+first = 'local=true,mark=4096,output="direct"'
+second = 'local=true,mark=524288,output="direct"'
+tos = 'local=true,dscp=5,output="direct"'
+root = 'local=true,uid=0,output="block"'
+reload(policy(first, second, tos, alpha))
+with local_socket(b"rr-alpha") as sock:
+    send(sock, True, mark=4097)
+    send(sock, True, mark=524288)
+    send(sock, True, dscp=5)
+    send(sock, False)
+    reload(policy(second, first, tos, alpha))
+    send(sock, True, mark=4096)
+    send(sock, False)
+    reload(policy(second, first, tos, beta, alpha))
+    send(sock, False)
+    reload(policy(alpha, first, second))
+    send(sock, False, mark=4096)
+    reload(policy(beta))
+    send(sock, True)
+    with local_socket(b"rr-beta") as fresh:
+        send(fresh, False)
+        absent = 'local=true,service="rr-absent.service",output="block"'
+        reload(policy(absent, first, root))
+        send(fresh, False)
+        send(fresh, True, mark=4096)
+reload(base)
+print(f"{mode}: local mark, DSCP, UID, socket creation and process reload OK")
 acl = base.replace('{interface="eth1",output="allow"}',
                    '{interface="eth1",protocol="tcp",destination="*:9431",output="drop"},\n'
                    '    {interface="eth1",output="allow"}')

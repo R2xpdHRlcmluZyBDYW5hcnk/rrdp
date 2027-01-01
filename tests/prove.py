@@ -74,6 +74,41 @@ prove('first matching endpoint rule wins even with overlapping later rules',
 prove('any failed conjunct falls through to remaining rules',
       [Not(match)], chosen != If(later,b,suffix))
 
+# Induction over the remaining ordered rules of one packet. Its socket
+# identity and policy bank are fixed. A cache hit holds the real value,
+# including UID 0 or an unsuccessful cookie/cgroup lookup (ID 0).
+running, packet_ok, is_local = [Bool('route_' + k) for k in ('active', 'basic', 'local')]
+mask, packet_mark = BitVecs('rule_mask skb_mark', 32)
+eligible = And(packet_ok, packet_mark & mask == mask)
+reached = And(running, eligible, is_local)
+eager_terms, needed, reads, invariants = [], [], [], []
+for field in ('uid', 'comm', 'service'):
+    want, known = Bool(field + '_want'), Bool(field + '_known')
+    real, cached, target = BitVecs(field + '_real ' + field + '_cache ' + field + '_goal', 32)
+    read = And(reached, want, Not(known))
+    valid = Or(known, read)
+    value = If(read, real, cached)
+    invariant = Or(Not(known), cached == real)
+    prove(field + ' cache invariant and no repeated or speculative read', [invariant],
+          Or(And(valid, value != real), And(known, Not(valid)),
+             And(read, Or(known, Not(want), Not(reached))),
+             And(reached, want, Not(valid))))
+    eager_terms.append(Or(Not(want), target == real))
+    needed.append(want)
+    reads.append(read)
+    reached = And(reached, Or(Not(want), And(valid, value == target)))
+    invariants.append(invariant)
+plain = And(running, eligible, Not(Or(*needed)))
+hit = Or(plain, reached)
+eager_hit = And(running, eligible, Or(Not(Or(*needed)), And(is_local, *eager_terms)))
+prove('lazy rule preserves eager first match and the continuation', invariants,
+      Or(hit != eager_hit, If(hit, a, suffix) != If(eager_hit, a, suffix)))
+prove('cached flow, earlier match, transit, field miss or plain mark/DSCP uses no identity',
+      [Or(Not(running), Not(is_local), Not(eligible), plain)], Or(*reads))
+prove('local mark bit suffices even with extra bits', invariants + [
+      running, packet_ok, is_local, mask == 4096, packet_mark & 4096 != 0, Not(Or(*needed))],
+      Or(Not(hit), Or(*reads)))
+
 # A hot bucket commits while holding the first lock. On the cold path,
 # the candidate comes from a valid choice array outside the lock. A competing
 # packet may finish before reacquisition. The second test is the commit point.

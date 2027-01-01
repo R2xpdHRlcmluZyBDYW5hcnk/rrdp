@@ -8,6 +8,7 @@ use crate::{
 use anyhow::{ensure, Context, Result};
 use libbpf_sys as b;
 use std::{
+    collections::BTreeMap,
     ffi::CStr,
     fs,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
@@ -41,6 +42,18 @@ impl<const K: usize, const V: usize> Map<K, V> {
 struct Bank {
     prefixes: Vec<[u32; 6]>,
     services: Vec<[u32; 3]>,
+    processes: BTreeMap<String, u32>,
+    last_process: u32,
+}
+
+fn comm_key(bank: u32, name: &str) -> [u32; 5] {
+    let mut bytes = [0u8; 16];
+    bytes[..name.len()].copy_from_slice(name.as_bytes());
+    let mut key = [bank; 5];
+    for (word, part) in key[1..].iter_mut().zip(bytes.chunks_exact(4)) {
+        *word = u32::from_ne_bytes(part.try_into().unwrap());
+    }
+    key
 }
 // Only prepare() creates a bank ready for a single selector update.
 pub(crate) struct Prepared([u32; 32]);
@@ -72,7 +85,8 @@ pub struct Fast {
     pub(crate) obj: Object,
     banks: [Bank; 2],
     current: u32,
-    processes: std::collections::BTreeMap<String, u32>,
+    socket_prog: Option<i32>,
+    socket_link: Option<OwnedFd>,
     config: [u32; 32],
     pub retry_links: bool,
     tc: i32,
@@ -87,7 +101,7 @@ impl Fast {
         Self::load(r, s, geo, guard, 2)
     }
     fn load(r: &Routing, s: &Snapshot, geo: &Database, guard: bool, retries: u8) -> Result<Self> {
-        let comm = !guard && r.local_output && r.all_rules().any(|rule| rule.process.is_some());
+        let comm = !guard && r.local_output;
         let raw =
             unsafe { b::bpf_object__open_mem(ELF.as_ptr().cast(), ELF.len() as _, ptr::null()) };
         rc(unsafe { b::libbpf_get_error(raw.cast()) } as i32)?;
@@ -113,7 +127,7 @@ impl Fast {
             local = early_out;
         }
         let fw = &r.conntrack;
-        obj.resize(c"rr_comm", r.all_rules().count().max(1) as u32)?;
+        obj.resize(c"rr_comm", if comm { 2 * 256 } else { 1 })?;
         obj.resize(c"rr_cgroup", 2 * 512)?;
         obj.resize(c"rr_cookies", fw.sessions)?;
         obj.resize(c"rr_host", fw.sessions)?;
@@ -146,22 +160,7 @@ impl Fast {
             links.push(unsafe { OwnedFd::from_raw_fd(fd) });
             Ok(())
         };
-        let names = Map::open(&obj, c"rr_comm")?;
         let wan = r.wan_out().id;
-        // Socket cookies keep their original process ID across policy changes.
-        let mut processes = std::collections::BTreeMap::new();
-        for name in r.all_rules().filter_map(|rule| rule.process.as_ref()) {
-            let next = processes.len() as u32 + 1;
-            let id = *processes.entry(name.clone()).or_insert(next);
-            let mut key = [0u8; 16];
-            key[..name.len()].copy_from_slice(name.as_bytes());
-            names.put(
-                std::array::from_fn::<u32, 4, _>(|i| {
-                    u32::from_ne_bytes(key[i * 4..i * 4 + 4].try_into().unwrap())
-                }),
-                [id],
-            )?;
-        }
         let transitions = Map::open(&obj, c"rr_tcp")?;
         for k in 0..384 {
             transitions.put(
@@ -251,16 +250,12 @@ impl Fast {
             obj,
             banks: Default::default(),
             current: 1,
-            processes,
+            socket_prog: comm.then(|| unsafe { b::bpf_program__fd(socket) }),
+            socket_link: None,
             config,
         };
         this.refresh(r, s, geo)?;
 
-        if comm {
-            let root = fs::File::open("/sys/fs/cgroup")?;
-            link(socket, root.as_raw_fd(), b::BPF_CGROUP_INET_SOCK_CREATE)
-                .context("attach socket hook")?;
-        }
         if guard {
             let dev = s.ports[&wan][0];
             Map::open(&this.obj, c"rr_in")?.put([dev], [wan])?;
@@ -278,6 +273,35 @@ impl Fast {
     ) -> Result<Prepared> {
         capacity(s, geo, r.conntrack.prefixes)?;
         let next = rules::inactive_bank(self.current);
+        // Only local steering sees socket identity. Keep IDs for retained
+        // names and never recycle an ID that a live cookie could still hold.
+        let names = Map::open(&self.obj, c"rr_comm")?;
+        let [a, b] = &mut self.banks;
+        let (live, bank) = if next == 1 { (a, b) } else { (b, a) };
+        bank.last_process = live.last_process;
+        while let Some((name, _)) = bank.processes.first_key_value() {
+            names.remove(comm_key(next, name))?;
+            bank.processes.pop_first();
+        }
+        if self.socket_prog.is_some() {
+            for name in r.rules.iter().filter_map(|rule| rule.process.as_ref()) {
+                if bank.processes.contains_key(name) {
+                    continue;
+                }
+                let id = match live.processes.get(name) {
+                    Some(id) => *id,
+                    None => {
+                        bank.last_process = bank
+                            .last_process
+                            .checked_add(1)
+                            .context("process IDs exhausted, use rrdp restart")?;
+                        bank.last_process
+                    }
+                };
+                names.put(comm_key(next, name), [id])?;
+                bank.processes.insert(name.clone(), id);
+            }
+        }
         let mut config = self.config;
         let filters = Map::open(&self.obj, c"rr_filters")?;
         let mut count = 0;
@@ -299,11 +323,10 @@ impl Fast {
             if rule.interface.is_some() {
                 row[31] = count + 1;
             }
-            if let Some(name) = &rule.process {
-                row[32] = *self
-                    .processes
-                    .get(name)
-                    .context("new process name requires rrdp restart")?;
+            if self.socket_prog.is_some() && count as usize >= r.acl().len() {
+                if let Some(name) = &rule.process {
+                    row[32] = bank.processes[name];
+                }
             }
             if let Some(name) = &rule.service {
                 row[33] = r
@@ -328,7 +351,6 @@ impl Fast {
         config[4] = count;
         config[5] = u32::from(r.firewall.as_ref().is_none_or(|f| f.default == "allow"));
         config[21] = s.layers.len() as u32;
-        let bank = &mut self.banks[next as usize];
         let routes = Map::<6, 6>::open(&self.obj, c"rr_routes")?;
         let groups = Map::<3, 1>::open(&self.obj, c"rr_cgroup")?;
         // Keep the unprocessed keys on error for the next retry.
@@ -418,9 +440,31 @@ impl Fast {
         let selected = rules::commit_bank(self.current, config[0], persisted.is_ok());
         persisted?;
         ensure!(selected != self.current, "inactive bank required");
+        // Attach before publication. A failed selector update drops the new
+        // link and the old selector still controls every socket creation.
+        let track = !self.banks[selected as usize].processes.is_empty();
+        let new_link = if track && self.socket_link.is_none() {
+            let root = fs::File::open("/sys/fs/cgroup")?;
+            let prog = self.socket_prog.context("missing socket hook")?;
+            let fd = rc(unsafe {
+                b::bpf_link_create(
+                    prog,
+                    root.as_raw_fd(),
+                    b::BPF_CGROUP_INET_SOCK_CREATE,
+                    ptr::null(),
+                )
+            })
+            .context("attach socket hook")?;
+            Some(unsafe { OwnedFd::from_raw_fd(fd) })
+        } else {
+            None
+        };
         #[cfg(feature = "dpdk")]
         let mut rev = self.revision.write().expect("publication lock");
         Map::open(&self.obj, c"rr_cfg")?.put([0], config)?;
+        if !track || new_link.is_some() {
+            self.socket_link = new_link;
+        }
         #[cfg(feature = "dpdk")]
         {
             *rev += 1;

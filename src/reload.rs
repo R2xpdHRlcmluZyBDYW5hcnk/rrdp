@@ -173,6 +173,29 @@ impl Drop for Server {
 // restart-only unless explicitly admitted here.
 fn compatible(live: &Config, next: &Config) -> Result<()> {
     let mut allowed = live.clone();
+    // Device discovery uses sets. Textual changes to the same explicit CPU
+    // set or device list leave the live resources unchanged.
+    if live.monitor.cpus != next.monitor.cpus
+        && live.monitor.cpus != "auto"
+        && next.monitor.cpus != "auto"
+        && crate::policy::list(&live.monitor.cpus)? == crate::policy::list(&next.monitor.cpus)?
+    {
+        allowed.monitor.cpus.clone_from(&next.monitor.cpus);
+    }
+    for (old, new) in [
+        (&mut allowed.irq.interfaces, &next.irq.interfaces),
+        (&mut allowed.flow.interfaces, &next.flow.interfaces),
+    ] {
+        if old != new {
+            let mut left = old.clone();
+            let mut right = new.clone();
+            left.sort_unstable();
+            right.sort_unstable();
+            if left == right {
+                old.clone_from(new);
+            }
+        }
+    }
     allowed.monitor.log_level = next.monitor.log_level.clone();
     allowed.monitor.report_samples = next.monitor.report_samples;
     let r = &mut allowed.routing;
@@ -192,14 +215,114 @@ fn compatible(live: &Config, next: &Config) -> Result<()> {
         old.rules.clone_from(&new.rules);
     }
     if allowed != *next {
-        bail!("reload supports routing rules, default_output, regular firewall rules, firewall default without early rules, log_level and report_samples. Other changes require rrdp restart");
+        bail!(
+            "changed settings require rrdp restart: {}",
+            restart_fields(&allowed, next)
+        );
     }
     Ok(())
+}
+
+// Diagnostic only. Never log configuration values, output names or URLs.
+// The full typed equality check above also protects future unknown settings.
+fn restart_fields(a: &Config, b: &Config) -> String {
+    let mut fields = Vec::new();
+    macro_rules! compare {
+        ($($($field:ident).+),+ $(,)?) => {
+            $(if a$(.$field)+ != b$(.$field)+ {
+                fields.push(stringify!($($field).+));
+            })+
+        };
+    }
+    compare!(
+        forwarding,
+        monitor.cpus,
+        monitor.interval_ms,
+        irq.enabled,
+        irq.interfaces,
+        irq.busy_percent,
+        irq.gap_points,
+        irq.consecutive,
+        irq.cooldown_ms,
+        irq.verify_attempts,
+        irq.verify_interval_ms,
+        flow.enabled,
+        flow.interfaces,
+        flow.mode,
+        flow.rps_adaptive,
+        flow.rps_cooldown_ms,
+        flow.slots,
+        flow.choices,
+        flow.queue_size,
+        flow.idle_ms,
+        flow.slack_points,
+        flow.key,
+        routing.enabled,
+        routing.lan,
+        routing.wan,
+        routing.local_output,
+        routing.auto_interfaces,
+        routing.import_policy,
+        routing.masquerade4_from,
+        routing.masquerade6_from,
+        routing.reverse_path,
+        routing.forward_ipv4,
+        routing.forward_ipv6,
+        routing.outputs,
+        routing.pmtu,
+        routing.conntrack,
+        routing.relay_io,
+        routing.geoip_file,
+        routing.update,
+        routing.interval_seconds,
+        routing.retry_seconds,
+        routing.timeout_seconds,
+        routing.max_bytes,
+        routing.url,
+        routing.checksum_url,
+    );
+    match (&a.routing.firewall, &b.routing.firewall) {
+        (Some(old), Some(new)) => {
+            if old.strict != new.strict {
+                fields.push("routing.firewall.strict");
+            }
+            if old.default != new.default {
+                fields.push("routing.firewall.default");
+            }
+        }
+        (None, None) => {}
+        _ => fields.push("routing.firewall"),
+    }
+    if fields.is_empty() {
+        return "other static setting".into();
+    }
+    fields.join(", ")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reorder_routes_with_equivalent_resource_sets() {
+        let mut live = Config::parse(crate::policy::TEMPLATE).unwrap();
+        live.monitor.cpus = "1-3".into();
+        let mut next = live.clone();
+        next.monitor.cpus = "3,1,2".into();
+        next.irq.interfaces.reverse();
+        next.flow.interfaces.reverse();
+        next.routing.rules.reverse();
+        compatible(&live, &next).unwrap();
+        next.monitor.cpus = "auto".into();
+        next.flow.interfaces.pop();
+        next.routing.url.push_str("?private");
+        let error = compatible(&live, &next).unwrap_err().to_string();
+        assert!(
+            error.ends_with("monitor.cpus, flow.interfaces, routing.url"),
+            "{error}"
+        );
+        assert!(!error.contains("private"));
+    }
 
     #[test]
     fn online_settings_are_opt_in() {

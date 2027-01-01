@@ -181,6 +181,7 @@ record!(Packet {
     uid: u32,
     comm: u32,
     service: u32,
+    resolved: u32,
     kind: u32,
     host_input: u32
 });
@@ -202,9 +203,7 @@ fn matches_fields(p: &Packet, r: &Filter) -> bool {
         || p.mark & r.mark != r.mark
         || (r.local != 0 && r.local != p.local + 1)
         || (r.onlink != 0 && r.onlink != 1 + (p.path.kind == 1) as u32)
-        || (r.uid_set != 0 && (p.local == 0 || r.uid != p.uid))
-        || (r.comm != 0 && r.comm != p.comm)
-        || (r.service != 0 && r.service != p.service)
+        || (p.local == 0 && (r.uid_set | r.comm | r.service) != 0)
         || (r.nhi != 0 && d >= r.nlo && d < r.nhi && ports(t.proto))
         || ((r.sh != 0 || r.dh != 0) && !ports(t.proto))
         || (r.sh != 0 && (s < r.sl || s >= r.sh))
@@ -217,4 +216,146 @@ fn matches_fields(p: &Packet, r: &Filter) -> bool {
         bad |= ((t.src[i] & r.sm[i]) ^ r.src[i]) | ((t.dst[i] & r.dm[i]) ^ r.dst[i]);
     }
     bad == 0
+}
+
+// Local TCX only. Cache misses as well as hits. UID zero is a valid owner.
+#[cfg(any(target_arch = "bpf", test))]
+#[inline(always)]
+fn matches_owner(
+    p: &mut Packet,
+    r: &Filter,
+    uid: impl FnOnce() -> u32,
+    comm: impl FnOnce() -> u32,
+    service: impl FnOnce() -> u32,
+) -> bool {
+    const UID: u32 = 1;
+    const COMM: u32 = 2;
+    const SERVICE: u32 = 4;
+    if r.uid_set != 0 {
+        if p.resolved & UID == 0 {
+            p.uid = uid();
+            p.resolved |= UID;
+        }
+        if p.uid != r.uid {
+            return false;
+        }
+    }
+    if r.comm != 0 {
+        if p.resolved & COMM == 0 {
+            p.comm = comm();
+            p.resolved |= COMM;
+        }
+        if p.comm != r.comm {
+            return false;
+        }
+    }
+    if r.service != 0 {
+        if p.resolved & SERVICE == 0 {
+            p.service = service();
+            p.resolved |= SERVICE;
+        }
+        if p.service != r.service {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod owner_tests {
+    use super::*;
+
+    fn run(local: u32, rules: &[Filter]) -> (Option<u32>, [u32; 3]) {
+        let mut p = Packet {
+            local,
+            mark: 4097,
+            dscp: 4,
+            ..Default::default()
+        };
+        let (mut u, mut c, mut s) = (0, 0, 0);
+        let hit = rules.iter().find(|r| {
+            matches_fields(&p, r)
+                && matches_owner(
+                    &mut p,
+                    r,
+                    || {
+                        u += 1;
+                        0
+                    },
+                    || {
+                        c += 1;
+                        0
+                    },
+                    || {
+                        s += 1;
+                        7
+                    },
+                )
+        });
+        (hit.map(|r| r.action), [u, c, s])
+    }
+
+    #[test]
+    fn ordered_lookups() {
+        let mark = Filter {
+            local: 2,
+            mark: 4096,
+            action: 64,
+            ..Default::default()
+        };
+        let dscp = Filter {
+            dscp: 5,
+            action: 3,
+            ..Default::default()
+        };
+        let process = Filter {
+            comm: 1,
+            action: 63,
+            ..Default::default()
+        };
+        let root = Filter {
+            uid_set: 1,
+            action: 1,
+            ..Default::default()
+        };
+        let service = Filter {
+            service: 7,
+            action: 2,
+            ..Default::default()
+        };
+        let excluded = Filter { mark: 2, ..process };
+        let wrong_uid = Filter {
+            uid: 1,
+            uid_set: 1,
+            service: 7,
+            ..process
+        };
+        assert_eq!(
+            run(1, &[excluded, mark, process, root, service]),
+            (Some(64), [0; 3])
+        );
+        assert_eq!(run(1, &[dscp, root]), (Some(3), [0; 3]));
+        assert_eq!(run(1, &[wrong_uid, mark]), (Some(64), [1, 0, 0]));
+        assert_eq!(
+            run(1, &[process, process, wrong_uid, root, mark]),
+            (Some(1), [1, 1, 0])
+        );
+        assert_eq!(
+            run(
+                1,
+                &[
+                    Filter {
+                        service: 8,
+                        ..service
+                    },
+                    service
+                ]
+            ),
+            (Some(2), [0, 0, 1])
+        );
+        assert_eq!(
+            run(0, &[root, service, process, mark, dscp]),
+            (Some(3), [0; 3])
+        );
+    }
 }

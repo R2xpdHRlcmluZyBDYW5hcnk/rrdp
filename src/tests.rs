@@ -1,6 +1,12 @@
 use super::policy::*;
 use std::time::Duration;
 
+#[cfg(not(feature = "dpdk"))]
+#[allow(dead_code)]
+mod wire {
+    include!("../bpf/src/wire.rs");
+}
+
 #[test]
 fn service_backend_is_explicit() {
     let cfg = TEMPLATE.replace("forwarding = \"kernel\"", "");

@@ -31,7 +31,7 @@ map!(rr_permit, u32, u32, 2, 16);
 map!(rr_iface, u32, u32, 2, 1024);
 map!(rr_tables, u32, [u32; 4], 2, 32);
 map!(rr_in, u32, u32, 1, 64);
-map!(rr_comm, [u8; 16], u32, 1, 1);
+map!(rr_comm, [u32; 5], u32, 1, 1);
 map!(rr_cgroup, [u32; 3], u32, 1, 1);
 map!(rr_cookies, u64, u32, 9, 1);
 map!(rr_ct, Tuple, Session, 9, 1);
@@ -136,9 +136,14 @@ unsafe fn begin(s: *mut Skb) -> *mut Packet {
 #[no_mangle]
 #[link_section = "cgroup/sock_create"]
 pub unsafe extern "C" fn remember_comm(sk: *mut bpf_sock) -> i32 {
-    let mut name = core::mem::MaybeUninit::<[u8; 16]>::uninit();
-    if bpf_get_current_comm(name.as_mut_ptr().cast(), 16) == 0 {
-        if let Some(id) = rr_comm.get(&name.assume_init()).as_ref() {
+    let Some(cfg) = rr_cfg.get(&0).as_ref() else {
+        return 1;
+    };
+    let mut key = core::mem::MaybeUninit::<[u32; 5]>::uninit();
+    let words = key.as_mut_ptr().cast::<u32>();
+    words.write(cfg.bank);
+    if bpf_get_current_comm(words.add(1).cast(), 16) == 0 {
+        if let Some(id) = rr_comm.get(&key.assume_init()).as_ref() {
             let cookie = bpf_get_socket_cookie(sk.cast());
             if cookie != 0 {
                 rr_cookies.put(&cookie, id, 0);
@@ -301,6 +306,12 @@ unsafe extern "C" fn decode(s: *mut Skb, p: *mut Packet) -> i32 {
     0
 }
 
+#[inline(always)]
+unsafe fn candidate(p: &Packet, k: u32, r: &Filter) -> bool {
+    matches_fields(p, r)
+        && (r.interface == 0 || number(&rr_iface, p.cfg.bank * 512 + k) == p.ifindex)
+        && (r.geo == 0 || !lookup(p, p.key.dst, r.geo).is_null())
+}
 #[no_mangle]
 #[inline(never)]
 unsafe extern "C" fn match_one(p: *const Packet, k: u32) -> i32 {
@@ -308,35 +319,74 @@ unsafe extern "C" fn match_one(p: *const Packet, k: u32) -> i32 {
     let Some(r) = rr_filters.get(&(p.cfg.bank * 512 + k)).as_ref() else {
         return -1;
     };
-    if !matches_fields(p, r)
-        || (r.interface != 0 && number(&rr_iface, p.cfg.bank * 512 + k) != p.ifindex)
-        || (r.geo != 0 && lookup(p, p.key.dst, r.geo).is_null())
+    if candidate(p, k, r) {
+        r.action as i32
+    } else {
+        0
+    }
+}
+#[no_mangle]
+#[inline(never)]
+unsafe extern "C" fn match_local_one(s: *mut Skb, p: *mut Packet, k: u32) -> i32 {
+    let Some(p) = p.as_mut() else { return -1 };
+    let Some(r) = rr_filters.get(&(p.cfg.bank * 512 + k)).as_ref() else {
+        return -1;
+    };
+    let bank = p.cfg.bank;
+    if !candidate(p, k, r)
+        || !matches_owner(
+            p,
+            r,
+            || bpf_get_socket_uid(s),
+            || {
+                rr_cookies
+                    .get(&bpf_get_socket_cookie(s.cast()))
+                    .as_ref()
+                    .copied()
+                    .unwrap_or(0)
+            },
+            || {
+                let id = bpf_skb_ancestor_cgroup_id(s, 2);
+                let key = [bank, id as u32, (id >> 32) as u32];
+                rr_cgroup.get(&key).as_ref().copied().unwrap_or(0)
+            },
+        )
     {
         return 0;
     }
     r.action as i32
 }
-#[no_mangle]
-#[inline(never)]
-unsafe extern "C" fn match_rules(p: *const Packet, start: u32, end: u32) -> i32 {
-    if p.is_null() {
-        return -1;
-    }
+#[inline(always)]
+fn first_match(start: u32, end: u32, mut evaluate: impl FnMut(u32) -> i32) -> i32 {
     for i in 0..256 {
         let k = start + i;
         if k >= end {
             break;
         }
-        let a = match_one(p, k);
+        let a = evaluate(k);
         if a != 0 {
             return a;
         }
     }
     0
 }
+#[no_mangle]
+#[inline(never)]
+unsafe extern "C" fn match_rules(p: *const Packet, start: u32, end: u32) -> i32 {
+    first_match(start, end, |k| match_one(p, k))
+}
+#[no_mangle]
+#[inline(never)]
+unsafe extern "C" fn match_local(s: *mut Skb, p: *mut Packet) -> i32 {
+    let Some(p) = p.as_mut() else { return -1 };
+    first_match(p.cfg.nacl, p.cfg.end, |k| match_local_one(s, p, k))
+}
 #[inline(always)]
 unsafe fn choose(p: &Packet) -> u32 {
-    let a = match_rules(p, p.cfg.nacl, p.cfg.end);
+    select_output(p, match_rules(p, p.cfg.nacl, p.cfg.end))
+}
+#[inline(always)]
+unsafe fn select_output(p: &Packet, a: i32) -> u32 {
     let action = if a == 0 { p.cfg.fallback } else { a as u32 };
     // 64 means direct. Local sockets preserve the output chosen for
     // their namespace, socket mark and optional SO_BINDTODEVICE.
@@ -730,7 +780,7 @@ unsafe fn is_ip(s: *mut Skb) -> bool {
     matches!((*s).protocol, IP | V6)
 }
 #[inline(always)]
-unsafe fn host_flow(p: &Packet, boot: bool) -> u32 {
+unsafe fn host_flow(s: *mut Skb, p: &mut Packet, boot: bool) -> u32 {
     let f = rr_host.get(&p.key);
     if !f.is_null() && (*f).expires > p.now {
         let id = (*f).out;
@@ -752,7 +802,8 @@ unsafe fn host_flow(p: &Packet, boot: bool) -> u32 {
     let id = if boot || p.cfg.local_output == 0 {
         p.input
     } else {
-        choose(p)
+        let a = match_local(s, p);
+        select_output(p, a)
     };
     if id <= 62 {
         let Some(dev) = port(p, id).as_ref() else {
@@ -780,15 +831,6 @@ pub unsafe extern "C" fn rr_local(s: *mut Skb) -> i32 {
         return DROP;
     };
     p.local = 1;
-    p.uid = bpf_get_socket_uid(s);
-    let cgid = bpf_skb_ancestor_cgroup_id(s, 2);
-    let grp = [p.cfg.bank, cgid as u32, (cgid >> 32) as u32];
-    if let Some(id) = rr_cgroup.get(&grp).as_ref() {
-        p.service = *id
-    }
-    if let Some(id) = rr_cookies.get(&bpf_get_socket_cookie(s.cast())).as_ref() {
-        p.comm = *id
-    }
     if decode(s, p) != 0
         || p.later != 0
         || p.more != 0
@@ -804,7 +846,7 @@ pub unsafe extern "C" fn rr_local(s: *mut Skb) -> i32 {
     if src.kind != 2 {
         return NEXT;
     }
-    let id = host_flow(p, false);
+    let id = host_flow(s, p, false);
     if id <= 62 && pmtu::apply(s, p, id, false, false) != 0 {
         return DROP;
     }
@@ -1195,7 +1237,7 @@ pub unsafe extern "C" fn rr_boot_out(s: *mut Skb) -> i32 {
     }
     if let Some(p) = begin(s).as_mut() {
         if decode(s, p) == 0 && p.later == 0 && p.icmp_error == 0 && p.echo != 2 {
-            host_flow(p, true);
+            host_flow(s, p, true);
         }
     }
     NEXT

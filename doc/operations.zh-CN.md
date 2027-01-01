@@ -4,7 +4,7 @@
 
 ## 安装准备
 
-发行包面向支持 BPF、TCX、bpffs 和 cgroup v2 的 Linux 6.12 及以上版本。处理器须为 ARM64 或支持 x86-64-v3。先对照 `SHA256SUMS` 校验安装包。在 ARM64 上可用 `apt install ./rrdp_0.3.6-1_arm64.deb` 或 `dnf install ./rrdp-0.3.6-1.arm64.rpm` 安装。首次安装后需要手动启用服务。升级保留已修改的配置，不会自动重启旧进程。
+发行包面向支持 BPF、TCX、bpffs 和 cgroup v2 的 Linux 6.12 及以上版本。处理器须为 ARM64 或支持 x86-64-v3。先对照 `SHA256SUMS` 校验安装包。在 ARM64 上可用 `apt install ./rrdp_0.3.7-1_arm64.deb` 或 `dnf install ./rrdp-0.3.7-1.arm64.rpm` 安装。首次安装后需要手动启用服务。升级保留已修改的配置，不会自动重启旧进程。
 
 主服务使用专用账户 `rrdp` 和 `NoNewPrivileges=yes`，保留网络、BPF、性能监测及访问 IRQ 文件所需的 Linux capabilities。安装时创建账户、`/etc/rrdp` 和 `/var/lib/rrdp`。配置文件属主和属组为 `root:rrdp`，权限为 `0640`。已有 GeoIP 数据库需要允许服务账户读取。随包文档和样例位于 `/usr/share/doc/rrdp`。
 
@@ -62,7 +62,9 @@ AF_PACKET 开机准备需要提前提供 `tun`、`sch_ingress`、`cls_matchall` 
 | `rrdp reload` 或 `systemctl reload rrdp.service` | 当前进程校验整份文件，准备并切换策略，然后返回结果。保留 TAP、工作线程及连接表。任一改动被拒绝时，原运行配置保持不变。 |
 | `rrdp restart` | 检查已安装的主配置、所需 GeoIP 缓存及 DPDK 端口语法，再向 systemd 异步提交完整重启任务。成功返回表示任务已入队。SSH 断开后 PID 1 仍会继续执行。 |
 
-热加载支持 `routing.rules`、`routing.default_output`、现有防火墙中的普通规则、`monitor.log_level` 和 `monitor.report_samples`。没有早期规则时还可以修改防火墙默认动作。进程名须在启动时已登记，新增 GeoIP 分组须在本地数据库中存在。分流变更用于新连接。访问策略仍可能阻断流量，包括管理流量。重载失败时，磁盘文件保留编辑后的内容。
+热加载支持 `routing.rules`、`routing.default_output`、现有防火墙中的普通规则、`monitor.log_level` 和 `monitor.report_samples`。没有早期规则时还可以修改防火墙默认动作。可以增删进程名和调整规则顺序。新登记的进程名只对登记后创建的套接字生效。持续登记的名称在规则重排后仍能匹配原有的套接字记录。新增 GeoIP 分组须在本地数据库中存在。分流变更用于新连接。访问策略仍可能阻断流量，包括管理流量。重载失败时，磁盘文件保留编辑后的内容。
+
+交换 IRQ 或分流接口列表的顺序、改写同一组显式 CPU 编号不会触发重启要求。若热加载因静态设置变化被拒绝，检查返回的字段名，并对照服务上次启动或成功重载时的配置。
 
 其他改动需要重启，包括转发模式、设备身份、网口、早期防护、严格检查、CPU 设置、连接容量和中继套接字。重启可能重建 TAP 并中断连接。设置了 systemd `RestrictNetworkInterfaces=` 的服务可能仍引用旧接口编号，需在新 LAN 就绪后重启受影响的网关。重新连接后使用 `systemctl status rrdp.service` 及日志确认结果。预检无法保证实际网卡一定可用。切回内核模式前需恢复物理口名称、过滤器及网络配置。`rrdp restore` 只恢复已记录的 CPU 设置。使用 `rrdp unguard IFACE` 移除固定防护前应先准备其他 WAN 防护。
 

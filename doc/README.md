@@ -160,6 +160,10 @@ Routing interface names use 1–15 ASCII letters, digits, dots, underscores, hyp
 
 Fields within a rule are combined with AND. The first match in each list wins. The firewall decides admission before steering chooses an exit. An existing session may keep its original exit. Each rule needs a condition and an action.
 
+Both forwarding modes use TCX for local output. A cached local flow keeps its exit. For a new route decision, each rule checks packet fields, interface and GeoIP before requesting any required UID, process or service identity. Each lookup runs at most once per decision, including misses. A first match on `{local=true,mark=4096,output="direct"}` or DSCP skips identity lookups for later rules. An earlier process rule still takes priority.
+
+While local process rules are active, a separate socket creation hook records matching creator IDs. Transit traffic cannot match local UID, process or service conditions.
+
 ### Rule fields for both lists
 
 | Field | Template or example | Meaning |

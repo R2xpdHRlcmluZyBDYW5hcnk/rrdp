@@ -29,6 +29,19 @@ prove("a failed reload preserves the live filter bank", valid + [Not(commit)],
 prove("a successful reload selects the staged filter and interface slot",
       valid + [commit], selected * 512 + index != slot)
 
+# The socket creation hook reads the same selector. A retained process
+# keeps its positive ID. Fresh IDs are above every previously issued ID.
+last_id, cookie, retained = Ints("last_process cookie_id retained_id")
+keep = Bools("keep_process")[0]
+issued = [0 <= cookie, cookie <= last_id, last_id < 2**32 - 1,
+          0 < retained, retained <= last_id]
+new_id = If(keep, retained, last_id + 1)
+prove("a new process never claims a previous socket or the zero miss ID", issued,
+      Or(new_id < 1, new_id >= 2**32,
+         (new_id == cookie) != And(keep, retained == cookie)))
+prove("a candidate comm key is invisible until the bank switch",
+      valid, (selected == other) != commit)
+
 # Relay retries use a monotonic deadline, independent of the link event
 # stream. Assume the poll loop runs after each timeout and registration
 # succeeds once the authenticated broker is ready on a stable interface.
