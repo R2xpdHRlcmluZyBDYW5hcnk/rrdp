@@ -18,6 +18,7 @@ mod decision;
 mod device;
 #[cfg(feature = "dpdk")]
 mod dpdk;
+mod egress;
 mod endpoint;
 mod fast;
 mod geo;
@@ -139,6 +140,9 @@ fn monitor(cfg: &mut Config, mode: &str, reload: Option<&reload::Server>) -> Res
         return Ok(());
     }
     let mut journal = Journal::new(rps);
+    let mut tcp_policy = egress::tcp_policy(cfg)?;
+    let mut egress = egress::Ports::default();
+    egress.reconcile(cfg, &mut journal)?;
     ensure!(cfg.cpus()? == pool, "affinity changed");
     if let Some(x) = x.as_mut() {
         if let Err(e) = x.reconcile(&dev, &cfg.flow.mode, &mut journal) {
@@ -168,6 +172,12 @@ fn monitor(cfg: &mut Config, mode: &str, reload: Option<&reload::Server>) -> Res
             state.poll(&cfg.routing, n % cfg.monitor.report_samples == 0)?;
         }
         ensure!(cfg.cpus()? == pool, "effective CPU set changed, restarting");
+        egress.reconcile(cfg, &mut journal)?;
+        if n % cfg.monitor.report_samples == 0 {
+            if let Some(policy) = tcp_policy.as_mut() {
+                policy.report()?;
+            }
+        }
         let busy = current.busy(&prev, &pool);
         let mut rps_ready = false;
         let links = (|| -> Result<Links> {

@@ -26,10 +26,22 @@ The middle column shows the shipped value where one exists, otherwise a valid ex
 | Field | Template or example | Meaning |
 | --- | --- | --- |
 | `forwarding`? | `"kernel"` | `"dpdk"` needs a DPDK build, routing and a sibling `ports.toml`. Omitting the key selects `"kernel"` for older configurations. Place it before the first table. |
+| `qdisc`? | `"fq_codel"` | Kernel transmit scheduling. Accepts `"fq"`, `"fq_codel"` or `"system"`. |
+| `tcp_congestion_control`? | `"bbr"` | Congestion control for new local TCP connections in kernel mode. Accepts `"bbr"` or `"system"`. |
 | `monitor` | `[monitor]` | CPU pool, sampling and diagnostics. |
 | `irq` | `[irq]` | Migration of eligible network interrupts. |
 | `flow` | `[flow]` | Kernel receive steering. This table is also validated in DPDK mode. |
 | `routing` | `[routing]` | Logical interfaces, policies, state tables and optional host services. |
+
+### Kernel queues and TCP
+
+Put both optional keys before the first table. Omitted keys use the template defaults. Select `"system"` independently to leave either function to the host. Changes require `rrdp restart`. DPDK validates both keys and ignores them at runtime.
+
+`fq` schedules flows fairly and supports local socket pacing. `fq_codel` adds active queue management for persistent delays. Neither sets a link bandwidth limit. At startup and on device discovery, rrdp uses `tc` on LAN and WAN when routing is enabled and on `flow.interfaces` when receive steering is enabled. Single queues use the root. Multiqueue devices keep an `mq` hierarchy with one scheduler per transmit queue. An implicit `mq 0:` needs a named `mq` root first. Switching may discard queued packets.
+
+rrdp manages automatically assigned `pfifo_fast`, `fq` and `fq_codel` queues. It leaves `noqueue` and custom trees alone. Check existing policies with `tc -s qdisc show dev eth0`. Service stop restores queues still owned by rrdp from its journal. Default leaves of a previously named `mq` are restored with explicit handles. Reserve handles `4000:` through `5fff:` and `7000:` for rrdp.
+
+A cgroup v2 eBPF sockops link selects BBR at active and passive TCP establishment for sockets under the cgroup mount in the service network namespace. This includes other applications in that namespace. The choice is independent of the system TCP default and writes no congestion control sysctl. Existing connections and forwarded TCP are unaffected. Applications can change the socket algorithm afterwards. Stopping the service removes the hook and leaves established connections intact. BBR, cgroup v2 and sockops support are required. Preload `tcp_bbr` if necessary. An unavailable algorithm or failed attachment is a startup error. Per-socket failures are counted and logged.
 
 <a id="ports"></a>
 
@@ -60,6 +72,8 @@ Port preparation runs before the network manager. A conflicting name, active unp
 | `cpus` | `"auto"` | Online CPUs allowed by process affinity. An explicit set such as `"0,2-5"` must be nonempty, contain only available CPUs and use IDs from 0 to 65535. DPDK requests one queue pair per effective logical CPU, up to 64. Driver and memory limits can reduce this count. Multiqueue CPU IDs must be below 1024. See the [operations guide](operations.md). |
 | `interval_ms` | `3000` | Positive sampling interval in milliseconds. DPDK also checks routing events on a shorter wait capped at 350 ms. |
 | `report_samples` | `10` | Positive number of monitoring iterations per periodic report. The duration depends on wakeups and the active backend. |
+
+The effective process affinity includes systemd `AllowedCPUs=` and `CPUAffinity=` constraints. An explicit `monitor.cpus` set can narrow the pool. Out-of-range selections fail. Load-driven migration picks the least busy sampled eligible CPU without another managed interrupt from an up interface.
 
 ### `[irq]`
 

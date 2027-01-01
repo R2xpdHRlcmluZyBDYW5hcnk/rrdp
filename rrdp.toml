@@ -1,5 +1,8 @@
 # The service reads this top-level setting at startup. DPDK needs ports.toml.
 forwarding = "kernel"
+# Kernel only. Use "system" to leave the corresponding policy untouched.
+qdisc = "fq_codel" # fq_codel or fq
+tcp_congestion_control = "bbr"
 # Runtime configuration. CPU lists are constrained by the effective affinity.
 # auto 使用服务进程的全部有效在线 CPU。可用 "4-6" 或 "4,6,7" 再缩小范围。
 [monitor]

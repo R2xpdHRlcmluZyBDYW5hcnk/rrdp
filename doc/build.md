@@ -49,6 +49,8 @@ For the native tests, set `PKG_CONFIG_PATH` to the matching DPDK directory. Inst
 ```bash
 cargo test --locked
 cargo test --locked --features dpdk
+cargo build --locked
+sudo bash tests/egress.sh target/debug/rrdp
 bash tests/unit-order.sh
 verus --no-cheating --crate-type lib src/rules.rs
 verus --no-cheating --crate-type lib bpf/src/decision.rs

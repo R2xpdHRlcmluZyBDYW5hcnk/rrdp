@@ -40,6 +40,8 @@
 (allow rrdp_t self (unix_stream_socket (create bind listen accept connect connectto read write getattr getopt setopt ioctl shutdown)))
 (allow rrdp_t self (unix_dgram_socket (create bind read write getattr getopt setopt ioctl shutdown connect sendto)))
 (allow rrdp_t self (netlink_route_socket (create bind read write getattr getopt setopt ioctl shutdown connect nlmsg_read nlmsg_write)))
+;; libbpf queries netdev XDP feature flags over generic netlink.
+(allow rrdp_t self (netlink_generic_socket (create bind read write getattr setopt)))
 (allow rrdp_t self (packet_socket (create bind read write getattr getopt setopt ioctl shutdown map)))
 (allow rrdp_t self (rawip_socket (create bind read write getattr getopt setopt ioctl shutdown connect)))
 (allow rrdp_t self (udp_socket (create bind read write getattr getopt setopt ioctl shutdown connect)))

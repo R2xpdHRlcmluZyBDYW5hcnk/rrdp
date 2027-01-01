@@ -378,3 +378,45 @@ projected = [session[0], session[1],
              If(reply, original[2], session[4])]
 prove('session projection retains fragment identity and translation in both directions',
       [], Or(*[a != b for a,b in zip(copied, projected)]))
+
+# Kernel egress policy model. A sockops call supplies a stable opcode and
+# network namespace cookie. The TCP helper can fail without denying traffic.
+op, owner, socket_ns = Ints('sockop owner socket_ns')
+enabled = Bool('bbr_hook_attached')
+apply_cc = And(enabled, Or(op == 4, op == 5), owner != 0, socket_ns == owner)
+prove('BBR cannot cross namespaces or run on a non-establishment callback',
+      [apply_cc], Or(owner == 0, socket_ns != owner, And(op != 4, op != 5)))
+prove('both active and passive local establishment select BBR',
+      [enabled, owner > 0, owner == socket_ns, Or(op == 4, op == 5)], Not(apply_cc))
+
+# mq child indices are hexadecimal, bounded to 1..4095 by leaf().
+i, j = Ints('mq_i mq_j')
+prove('installed, restored and named mq handles cannot alias',
+      [i >= 0, i <= 4095, j >= 0, j <= 4095],
+      Or(0x4000+i == 0x5000+j, 0x4000+i == 0x7000, 0x5000+j == 0x7000,
+         And(i != j, 0x4000+i == 0x4000+j)))
+# A pre-written journal covers every slot. Model interruption before or
+# after any change in a batch, assuming no other writer during each tc call.
+count, done, prior_q, goal_q, external_q = Ints('queues done prior_q goal_q external_q')
+other_writer = Bool('slot_or_device_replaced')
+live_q = If(other_writer, external_q, If(i < done, goal_q, prior_q))
+recover_q = If(And(Not(other_writer), live_q == goal_q), prior_q, live_q)
+prove('every partial prefix recovers and foreign changes survive',
+      [count > 0, i >= 0, i < count, done >= 0, done <= count],
+      recover_q != If(other_writer, external_q, prior_q))
+
+# An eligible IRQ candidate must be online, inside the service affinity
+# and inside any explicit monitor selection. Induction over the minimum
+# reduction shows adding any valid candidate never raises the chosen load.
+auto_pool, online_cpu, service_cpu, listed_cpu, occupied, source_cpu = [
+    Bool('candidate_' + key) for key in ('auto','online','service','listed','used','same')]
+eligible_cpu = And(online_cpu, service_cpu, Or(auto_pool, listed_cpu),
+                   Not(occupied), Not(source_cpu))
+prove('IRQ target never escapes systemd or a narrower explicit CPU set',
+      [eligible_cpu], Or(Not(service_cpu), And(Not(auto_pool), Not(listed_cpu)),
+                         occupied, source_cpu, Not(online_cpu)))
+current_min, candidate_load, prior_load = Ints('current_min candidate_load prior_load')
+next_min = If(And(eligible_cpu, candidate_load < current_min), candidate_load, current_min)
+prove('IRQ minimum remains no busier than any available sampled processor',
+      [current_min <= prior_load],
+      Or(next_min > prior_load, And(eligible_cpu, next_min > candidate_load)))

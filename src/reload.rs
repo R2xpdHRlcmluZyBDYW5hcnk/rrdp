@@ -236,6 +236,8 @@ fn restart_fields(a: &Config, b: &Config) -> String {
     }
     compare!(
         forwarding,
+        qdisc,
+        tcp_congestion_control,
         monitor.cpus,
         monitor.interval_ms,
         irq.enabled,
@@ -339,6 +341,18 @@ mod tests {
         next.flow.rps_adaptive = !live.flow.rps_adaptive;
         assert!(compatible(&live, &next).is_err());
         next.flow = live.flow.clone();
+        next.qdisc = crate::policy::Qdisc::Fq;
+        assert!(compatible(&live, &next)
+            .unwrap_err()
+            .to_string()
+            .contains("qdisc"));
+        next.qdisc = live.qdisc;
+        next.tcp_congestion_control = crate::policy::Congestion::System;
+        assert!(compatible(&live, &next)
+            .unwrap_err()
+            .to_string()
+            .contains("tcp_congestion_control"));
+        next.tcp_congestion_control = live.tcp_congestion_control;
         next.forwarding = match live.forwarding {
             Forwarding::Kernel => Forwarding::Dpdk,
             Forwarding::Dpdk => Forwarding::Kernel,

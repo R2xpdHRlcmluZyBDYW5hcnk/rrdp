@@ -3,6 +3,9 @@
 # Replace interface names, addresses and the sample policy before deployment.
 # This example uses GeoIP and a default-deny firewall. It is not the installer template.
 forwarding = "dpdk"
+# Kernel only. Use "system" to leave the corresponding policy untouched.
+qdisc = "fq_codel" # fq_codel or fq
+tcp_congestion_control = "bbr"
 
 [monitor]
 log_level = "info"

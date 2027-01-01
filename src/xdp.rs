@@ -27,9 +27,10 @@ pub(crate) fn rc(n: i32) -> Result<i32> {
     }
 }
 impl Object {
-    fn open() -> Result<Self> {
-        let obj =
-            unsafe { b::bpf_object__open_mem(OBJ.as_ptr().cast(), OBJ.len() as _, ptr::null()) };
+    pub(crate) fn from_bytes(image: &[u8]) -> Result<Self> {
+        let obj = unsafe {
+            b::bpf_object__open_mem(image.as_ptr().cast(), image.len() as _, ptr::null())
+        };
         let err = unsafe { b::libbpf_get_error(obj.cast()) };
         rc(err as i32)?;
         ensure!(!obj.is_null(), "open XDP object");
@@ -99,7 +100,7 @@ pub struct Xdp {
 }
 impl Xdp {
     pub fn prepare(cpus: &Set, flow: &Flow, picks: &[u32]) -> Result<Self> {
-        let obj = Object::open()?;
+        let obj = Object::from_bytes(OBJ)?;
         obj.resize(c"rf_slots", flow.slots)?;
         obj.resize(c"rf_cpus", *cpus.last().context("empty cpus")? + 1)?;
         obj.resize(c"rf_choices", flow.choices)?;

@@ -3,6 +3,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 bash tests/rps-policy.sh
+# XDP capability discovery uses generic netlink even in SKB mode.
+grep -Fxq '(allow rrdp_t self (netlink_generic_socket (create bind read write getattr setopt)))' packaging/rrdp.cil
 # GeoIP downloads use the system CA bundle and resolver in the service domain.
 diff -u - <(grep -E '^\(allow rrdp_t (cert_t|net_conf_t|tls_privkey_t) ' packaging/rrdp.cil | LC_ALL=C sort) <<'EOF'
 (allow rrdp_t cert_t (dir (search)))

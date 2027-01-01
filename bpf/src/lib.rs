@@ -76,6 +76,8 @@ mod observe;
 mod route;
 #[cfg(feature = "router")]
 mod steer;
+#[cfg(feature = "tcp")]
+mod tcp;
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
     loop {

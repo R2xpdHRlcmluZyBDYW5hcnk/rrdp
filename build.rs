@@ -32,7 +32,7 @@ fn main() {
         assert!(status.success(), "Rust BPF compilation failed");
         out.join("bpf")
     };
-    for name in ["router", "fast"] {
+    for name in ["router", "fast", "tcp"] {
         let src = dir.join(format!("{name}.o"));
         println!("cargo:rerun-if-changed={}", src.display());
         fs::copy(src, out.join(format!("{name}.bpf.o"))).unwrap();

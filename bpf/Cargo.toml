@@ -12,6 +12,7 @@ aya-ebpf-bindings = "=0.3.0"
 router = []
 fast = []
 observe = []
+tcp = []
 [profile.release]
 debug = 2
 opt-level = 3

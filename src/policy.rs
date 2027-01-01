@@ -14,6 +14,10 @@ pub const TEMPLATE: &str = include_str!("../rrdp.toml");
 pub struct Config {
     #[serde(default)]
     pub forwarding: Forwarding,
+    #[serde(default)]
+    pub qdisc: Qdisc,
+    #[serde(default)]
+    pub tcp_congestion_control: Congestion,
     pub routing: crate::route::Routing,
     pub monitor: Monitor,
     pub irq: Irq,
@@ -25,6 +29,21 @@ pub enum Forwarding {
     Dpdk,
     #[default]
     Kernel,
+}
+#[derive(Deserialize, Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Qdisc {
+    #[default]
+    FqCodel,
+    Fq,
+    System,
+}
+#[derive(Deserialize, Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Congestion {
+    #[default]
+    Bbr,
+    System,
 }
 #[derive(Deserialize, Debug, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]

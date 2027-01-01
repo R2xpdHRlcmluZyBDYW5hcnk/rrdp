@@ -197,6 +197,8 @@ pub struct Journal {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rps_next: Option<String>,
     masks: Vec<SavedMask>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub qdiscs: Vec<crate::egress::Saved>,
     // Persist the batch before its first write. Both lists are restored
     // on exit, including a crash between the writes and the next save.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -215,7 +217,7 @@ impl Journal {
             ..Self::default()
         }
     }
-    fn save(&self) -> Result<()> {
+    pub fn save(&self) -> Result<()> {
         let tmp = format!("{STATE}.tmp");
         fs::write(&tmp, serde_json::to_vec(self)?)?;
         fs::rename(tmp, STATE)?;
@@ -461,6 +463,11 @@ pub fn restore() -> Result<()> {
     }
     let j: Journal = serde_json::from_slice(&fs::read(STATE)?)?;
     let mut failures = Vec::new();
+    for q in j.qdiscs.iter().rev() {
+        if let Err(e) = q.restore() {
+            failures.push(format!("{e:#}"));
+        }
+    }
     for mask in j.pending.iter().rev().chain(&j.masks) {
         if let Err(e) = restore_mask(
             mask,

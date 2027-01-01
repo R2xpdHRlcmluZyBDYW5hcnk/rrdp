@@ -52,6 +52,19 @@ verus! {
         (capacity as u64) * (idle as u64)
     }
 
+    // Only leaves of mq may receive a flow scheduler.
+    pub fn queue_target(mq:bool,root:bool,child:bool,plain:bool,changed:bool) -> (ok:bool)
+        ensures ok == (plain && changed && ((!mq && root && !child) || (mq && !root && child))),
+    {
+        plain && changed && root != child && child == mq
+    }
+
+    pub fn restore_queue(same_device:bool,same_slot:bool,owned:bool) -> (ok:bool)
+        ensures ok == (same_device && same_slot && owned),
+    {
+        same_device && same_slot && owned
+    }
+
     pub fn rps_ready(repeated:bool,changed:bool,cooling:bool,subset:bool,nonempty:bool,quiet:bool) -> (ok:bool)
         ensures ok == (repeated && changed && !cooling && subset && nonempty && quiet),
     {
