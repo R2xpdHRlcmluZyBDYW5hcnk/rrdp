@@ -4,7 +4,7 @@
 
 ## Before installation
 
-The packages target Linux 6.12 or newer with BPF, TCX, bpffs and cgroup v2. The CPU must support ARM64 or x86-64-v3. Install the matching package with `apt install ./rrdp_0.3.7-1_arm64.deb` or `dnf install ./rrdp-0.3.7-1.arm64.rpm` on ARM64. Verify the checksum against `SHA256SUMS` first. A new installation leaves activation to the administrator. Upgrades preserve edited configuration and do not automatically restart the old daemon.
+The packages target Linux 6.12 or newer with BPF, TCX, bpffs and cgroup v2. The CPU must support ARM64 or x86-64-v3. Install the matching package with `apt install ./rrdp_0.3.8-1_arm64.deb` or `dnf install ./rrdp-0.3.8-1.arm64.rpm` on ARM64. Verify the checksum against `SHA256SUMS` first. A new installation leaves activation to the administrator. Upgrades preserve edited configuration and do not automatically restart the old daemon.
 
 The service runs as `rrdp` with `NoNewPrivileges=yes` and capabilities for networking, BPF, performance monitoring and access to IRQ files. The installer creates the account, `/etc/rrdp` and `/var/lib/rrdp`. Keep configuration files owned by `root:rrdp` with mode `0640`. Check the service can read any existing GeoIP database. Packaged examples and guides are in `/usr/share/doc/rrdp`.
 

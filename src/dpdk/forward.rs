@@ -178,11 +178,12 @@ impl Engine {
         }
         Ok(main)
     }
-    fn matches(&self, p: &Packet, acl: bool) -> Result<Option<u32>> {
+    fn matches(&self, p: &Packet, ethernet: &[u8; 12], acl: bool) -> Result<Option<u32>> {
         let (fw, routes) = self.filters_now.split_at(self.cfg.nacl as usize);
         for f in if acl { fw } else { routes } {
             if matches_fields(p, f)
                 && (f.interface == 0 || f.interface == p.ifindex)
+                && (f.mac_set == 0 || matches_mac(ethernet, f))
                 && (f.geo == 0 || self.lookup(p.key, p.key.dst, f.geo)?.is_some())
             {
                 return Ok(Some(f.action));
@@ -268,6 +269,7 @@ impl Engine {
         let Some(mut p) = packet::parse(frame) else {
             return Ok(Host);
         };
+        let ethernet = frame.first_chunk::<12>().context("short Ethernet header")?;
         p.input = self.ids[side];
         p.ifindex = input.index;
         p.cfg = self.cfg;
@@ -275,7 +277,7 @@ impl Engine {
         let t = p.key;
         if p.input == p.cfg.wan && packet::lease_reply(&p, frame) {
             p.host_input = 1;
-            let acl = self.matches(&p, true)?;
+            let acl = self.matches(&p, ethernet, true)?;
             return Ok(
                 if decision::access(acl.is_some(), acl == Some(1), p.cfg.allow != 0) {
                     Host
@@ -362,12 +364,12 @@ impl Engine {
             }
             p.flow = f;
         } else {
-            let acl = self.matches(&p, true)?;
+            let acl = self.matches(&p, ethernet, true)?;
             if !decision::access(acl.is_some(), acl == Some(1), p.cfg.allow != 0) {
                 return Ok(Drop);
             }
             let selected = decision::output(
-                self.matches(&p, false)?.unwrap_or(p.cfg.fallback),
+                self.matches(&p, ethernet, false)?.unwrap_or(p.cfg.fallback),
                 false,
                 p.input,
                 matches!(p.path.kind, 1 | 3),

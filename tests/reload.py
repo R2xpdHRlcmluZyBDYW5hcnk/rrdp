@@ -22,7 +22,7 @@ def endpoint(ns, ip, port=0):
             with open(f"/run/netns/ns{ns}", "rb") as target:
                 os.setns(target, os.CLONE_NEWNET)
         try:
-            sock = socket.socket()
+            sock = socket.socket(socket.AF_INET6 if ":" in ip else socket.AF_INET)
             sock.settimeout(2)
             sock.bind((ip, port))
             if port:
@@ -33,7 +33,7 @@ def endpoint(ns, ip, port=0):
 
 
 def connect(server, blocked=False):
-    client = endpoint(1, "10.1.0.2")
+    client = endpoint(1, "2001:db8:1::2" if server.family == socket.AF_INET6 else "10.1.0.2")
     if blocked:
         client.settimeout(0.5)
         with client:
@@ -158,12 +158,37 @@ with local_socket(b"rr-alpha") as sock:
         send(fresh, True, mark=4096)
 reload(base)
 print(f"{mode}: local mark, DSCP, UID, socket creation and process reload OK")
+remote6 = endpoint(2, "2001:db8:2::2", 9431)
+src = 'mac="02:00:00:00:01:02"'
+dst = 'destination_mac="02:00:00:00:01:01"'
+deny = f'{src},{dst},protocol="tcp",destination="*:9431",output="block"'
+reload(policy(deny))
+connect(remote, blocked=True)
+connect(remote6, blocked=True)
+reload(policy('mac="02:00:00:00:01",output="direct"'), "invalid source MAC")
+connect(remote, blocked=True)
+for miss in [deny.replace("01:02", "01:03"), deny.replace("01:01", "01:04")]:
+    reload(policy(miss))
+    exchange(connect(remote))
+    exchange(connect(remote6))
+reload(policy(f'{src},output="direct"', deny))
+exchange(connect(remote))
+reload(policy(f'{dst},destination="*:9431",output="block"'))
+connect(remote6, blocked=True)
+reload(policy(f'{src},destination="*:9432",output="gaming"', 'destination="*:9432",output="block"'))
+subprocess.run([sys.executable, "tests/dpdk-policy.py", "mac"], check=True)
+reload(base)
+print(f"{mode}: Ethernet source, destination, IPv4/IPv6 and TUN steering OK")
 acl = base.replace('{interface="eth1",output="allow"}',
                    '{interface="eth1",protocol="tcp",destination="*:9431",output="drop"},\n'
                    '    {interface="eth1",output="allow"}')
 assert acl != base
 reload(acl)
 connect(remote, blocked=True)
+reload(acl.replace('protocol="tcp",destination="*:9431"', src + ',protocol="tcp",destination="*:9431"'))
+connect(remote, blocked=True)
+reload(acl.replace('protocol="tcp",destination="*:9431"', dst.replace("01:01", "01:04") + ',protocol="tcp",destination="*:9431"'))
+exchange(connect(remote))
 reload(base)
 exchange(connect(remote))
 print(f"{mode}: live TCP management and transit, new policy, rollback and unchanged ifindices OK")

@@ -158,16 +158,8 @@ fn check_capture(w: &str, address: &str) -> Result<()> {
     Ok(())
 }
 fn mac(a: &str) -> Option<[u8; 6]> {
-    let mut m = [0; 6];
-    let mut split = a.split(':');
-    for byte in &mut m {
-        let s = split.next()?;
-        if s.len() != 2 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        *byte = u8::from_str_radix(s, 16).ok()?;
-    }
-    (split.next().is_none() && m != [0; 6] && m[0] & 1 == 0).then_some(m)
+    let m = crate::endpoint::mac_bytes(a)?;
+    (m != [0; 6] && m[0] & 1 == 0).then_some(m)
 }
 fn pci(s: &str) -> bool {
     s.len() == 12

@@ -1,5 +1,5 @@
 """Z3 proof obligations for the state machine, not a network order proof."""
-from z3 import Not, Bool
+from z3 import Not, Bool, BitVec, Extract
 from z3 import (And, BitVecs, BitVecVal, If, Ints, Or, Solver, UGT, UGE, unsat)
 
 def prove(name, assumptions, violation):
@@ -108,6 +108,34 @@ prove('cached flow, earlier match, transit, field miss or plain mark/DSCP uses n
 prove('local mark bit suffices even with extra bits', invariants + [
       running, packet_ok, is_local, mask == 4096, packet_mark & 4096 != 0, Not(Or(*needed))],
       Or(Not(hit), Or(*reads)))
+
+# An Ethernet frame starts with destination then source, six bytes each.
+# The loader writes native u32 words and both consumers read the original
+# bytes on the same target. Presence is independent of the address value.
+header, pattern = BitVecs('ethernet_header ethernet_pattern', 96)
+flags = BitVec('mac_set', 2)
+ethernet, cached_header, load_ok = [Bool(k) for k in ('ethernet', 'cached_header', 'load_ok')]
+want_src, want_dst = flags & 1 != 0, flags & 2 != 0
+def mac_difference(start):
+    delta = BitVecVal(0, 8)
+    for i in range(start, start + 6):
+        delta |= Extract(95 - i*8, 88 - i*8, header ^ pattern)
+    return delta
+src_equal = Extract(47, 0, header) == Extract(47, 0, pattern)
+dst_equal = Extract(95, 48, header) == Extract(95, 48, pattern)
+native = And(Or(Not(want_src), mac_difference(6) == 0),
+             Or(Not(want_dst), mac_difference(0) == 0))
+expected = And(Or(Not(want_src), src_equal), Or(Not(want_dst), dst_equal))
+prove('exact MAC predicates preserve source, destination and wildcard semantics',
+      [], native != expected)
+read_mac = And(running, packet_ok, ethernet, flags != 0, Not(cached_header))
+mac_ok = And(running, packet_ok, Or(flags == 0, And(ethernet, Or(cached_header, load_ok), native)))
+prove('TCX and native Ethernet match agree when the header is readable',
+      [ethernet, load_ok], mac_ok != And(running, packet_ok, expected))
+prove('no MAC match without Ethernet, and no read for plain or cached rules',
+      [], Or(And(mac_ok, flags != 0, Not(ethernet)),
+             And(read_mac, Or(cached_header, flags == 0, Not(running), Not(packet_ok))),
+             And(read_mac, Not(load_ok), mac_ok)))
 
 # A hot bucket commits while holding the first lock. On the cold path,
 # the candidate comes from a valid choice array outside the lock. A competing

@@ -89,7 +89,9 @@ record!(Filter {
     geo: u32,
     kind: u32,
     ttl: u32,
-    host_input: u32
+    host_input: u32,
+    mac_set: u32,
+    ethernet: [u8; 12]
 });
 record!(Lpm {
     bits: u32,
@@ -183,8 +185,19 @@ record!(Packet {
     service: u32,
     resolved: u32,
     kind: u32,
-    host_input: u32
+    host_input: u32,
+    ethernet: [u8; 12]
 });
+#[inline(always)]
+fn matches_mac(ethernet: &[u8; 12], r: &Filter) -> bool {
+    let mut src = 0;
+    let mut dst = 0;
+    for i in 0..6 {
+        src |= ethernet[6 + i] ^ r.ethernet[6 + i];
+        dst |= ethernet[i] ^ r.ethernet[i];
+    }
+    (r.mac_set & 1 == 0 || src == 0) && (r.mac_set & 2 == 0 || dst == 0)
+}
 #[inline(always)]
 fn ports(proto: u8) -> bool {
     matches!(proto, 6 | 17 | 33 | 132 | 136)
@@ -202,6 +215,7 @@ fn matches_fields(p: &Packet, r: &Filter) -> bool {
         || (r.dscp != 0 && r.dscp != p.dscp + 1)
         || p.mark & r.mark != r.mark
         || (r.local != 0 && r.local != p.local + 1)
+        || (r.mac_set != 0 && p.l2 != 14)
         || (r.onlink != 0 && r.onlink != 1 + (p.path.kind == 1) as u32)
         || (p.local == 0 && (r.uid_set | r.comm | r.service) != 0)
         || (r.nhi != 0 && d >= r.nlo && d < r.nhi && ports(t.proto))
@@ -264,6 +278,33 @@ fn matches_owner(
 #[cfg(test)]
 mod owner_tests {
     use super::*;
+
+    #[test]
+    fn ethernet_only_matches_present_addresses() {
+        let mut rule = Filter {
+            mac_set: 3,
+            ethernet: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+            ..Default::default()
+        };
+        assert!(!matches_fields(&Packet::default(), &rule));
+        assert!(matches_fields(
+            &Packet {
+                l2: 14,
+                ..Default::default()
+            },
+            &rule
+        ));
+        for bits in 0..=3 {
+            rule.mac_set = bits;
+            assert!(matches_mac(&rule.ethernet, &rule));
+            for index in 0..12 {
+                let mut changed = rule.ethernet;
+                changed[index] ^= 1;
+                let flag = if index < 6 { 2 } else { 1 };
+                assert_eq!(matches_mac(&changed, &rule), bits & flag == 0);
+            }
+        }
+    }
 
     fn run(local: u32, rules: &[Filter]) -> (Option<u32>, [u32; 3]) {
         let mut p = Packet {

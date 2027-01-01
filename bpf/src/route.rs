@@ -306,34 +306,33 @@ unsafe extern "C" fn decode(s: *mut Skb, p: *mut Packet) -> i32 {
     0
 }
 
-#[inline(always)]
-unsafe fn candidate(p: &Packet, k: u32, r: &Filter) -> bool {
-    matches_fields(p, r)
-        && (r.interface == 0 || number(&rr_iface, p.cfg.bank * 512 + k) == p.ifindex)
-        && (r.geo == 0 || !lookup(p, p.key.dst, r.geo).is_null())
-}
 #[no_mangle]
 #[inline(never)]
-unsafe extern "C" fn match_one(p: *const Packet, k: u32) -> i32 {
-    let Some(p) = p.as_ref() else { return -1 };
-    let Some(r) = rr_filters.get(&(p.cfg.bank * 512 + k)).as_ref() else {
-        return -1;
-    };
-    if candidate(p, k, r) {
-        r.action as i32
-    } else {
-        0
-    }
-}
-#[no_mangle]
-#[inline(never)]
-unsafe extern "C" fn match_local_one(s: *mut Skb, p: *mut Packet, k: u32) -> i32 {
+unsafe extern "C" fn match_one(s: *mut Skb, p: *mut Packet, k: u32) -> i32 {
     let Some(p) = p.as_mut() else { return -1 };
     let Some(r) = rr_filters.get(&(p.cfg.bank * 512 + k)).as_ref() else {
         return -1;
     };
+    if !matches_fields(p, r)
+        || (r.interface != 0 && number(&rr_iface, p.cfg.bank * 512 + k) != p.ifindex)
+    {
+        return 0;
+    }
+    if r.mac_set != 0 {
+        // Share one header read between all eligible ACL and routing rules.
+        const ETHERNET: u32 = 8;
+        if p.resolved & ETHERNET == 0 {
+            if !load(s, 0, &mut p.ethernet) {
+                return -1;
+            }
+            p.resolved |= ETHERNET;
+        }
+        if !matches_mac(&p.ethernet, r) {
+            return 0;
+        }
+    }
     let bank = p.cfg.bank;
-    if !candidate(p, k, r)
+    if (r.geo != 0 && lookup(p, p.key.dst, r.geo).is_null())
         || !matches_owner(
             p,
             r,
@@ -356,37 +355,30 @@ unsafe extern "C" fn match_local_one(s: *mut Skb, p: *mut Packet, k: u32) -> i32
     }
     r.action as i32
 }
-#[inline(always)]
-fn first_match(start: u32, end: u32, mut evaluate: impl FnMut(u32) -> i32) -> i32 {
+#[no_mangle]
+#[inline(never)]
+unsafe extern "C" fn match_rules(s: *mut Skb, p: *mut Packet, start: u32, end: u32) -> i32 {
+    if p.is_null() {
+        return -1;
+    }
     for i in 0..256 {
         let k = start + i;
         if k >= end {
             break;
         }
-        let a = evaluate(k);
+        let a = match_one(s, p, k);
         if a != 0 {
             return a;
         }
     }
     0
 }
-#[no_mangle]
-#[inline(never)]
-unsafe extern "C" fn match_rules(p: *const Packet, start: u32, end: u32) -> i32 {
-    first_match(start, end, |k| match_one(p, k))
-}
-#[no_mangle]
-#[inline(never)]
-unsafe extern "C" fn match_local(s: *mut Skb, p: *mut Packet) -> i32 {
-    let Some(p) = p.as_mut() else { return -1 };
-    first_match(p.cfg.nacl, p.cfg.end, |k| match_local_one(s, p, k))
-}
 #[inline(always)]
-unsafe fn choose(p: &Packet) -> u32 {
-    select_output(p, match_rules(p, p.cfg.nacl, p.cfg.end))
-}
-#[inline(always)]
-unsafe fn select_output(p: &Packet, a: i32) -> u32 {
+unsafe fn choose(s: *mut Skb, p: &mut Packet) -> u32 {
+    let a = match_rules(s, p, p.cfg.nacl, p.cfg.end);
+    if a < 0 {
+        return 65;
+    }
     let action = if a == 0 { p.cfg.fallback } else { a as u32 };
     // 64 means direct. Local sockets preserve the output chosen for
     // their namespace, socket mark and optional SO_BINDTODEVICE.
@@ -403,8 +395,8 @@ unsafe fn select_output(p: &Packet, a: i32) -> u32 {
     decision::egress(selected, out.index, out.masq & 16 != 0)
 }
 #[inline(always)]
-unsafe fn allowed(p: &Packet) -> bool {
-    let a = match_rules(p, 0, p.cfg.nacl);
+unsafe fn allowed(s: *mut Skb, p: &mut Packet) -> bool {
+    let a = match_rules(s, p, 0, p.cfg.nacl);
     let ok = decision::access(a != 0, a == 1, p.cfg.allow != 0) as u32;
     number(&rr_permit, 2 + ok) != 0
 }
@@ -507,19 +499,19 @@ unsafe fn valid_echo(p: &Packet, reverse: u32, live: u32) -> bool {
 }
 #[no_mangle]
 #[inline(never)]
-unsafe extern "C" fn start_session(p: *mut Packet) -> i32 {
+unsafe extern "C" fn start_session(s: *mut Skb, p: *mut Packet) -> i32 {
     let Some(p) = p.as_mut() else { return 0 };
     if p.later != 0 || p.icmp_error != 0 || !valid_echo(p, 0, 0) {
         return 0;
     }
-    if !allowed(p) {
+    if !allowed(s, p) {
         return -1;
     }
     p.flow.state = step(p, 0, 0);
     if p.flow.state == 0 {
         return 0;
     }
-    let id = choose(p);
+    let id = choose(s, p);
     if id > 62 {
         return -1;
     }
@@ -802,8 +794,7 @@ unsafe fn host_flow(s: *mut Skb, p: &mut Packet, boot: bool) -> u32 {
     let id = if boot || p.cfg.local_output == 0 {
         p.input
     } else {
-        let a = match_local(s, p);
-        select_output(p, a)
+        choose(s, p)
     };
     if id <= 62 {
         let Some(dev) = port(p, id).as_ref() else {
@@ -867,8 +858,8 @@ pub unsafe extern "C" fn rr_local(s: *mut Skb) -> i32 {
 }
 #[no_mangle]
 #[inline(never)]
-unsafe extern "C" fn host_ok(p: *const Packet) -> i32 {
-    let Some(p) = p.as_ref() else { return 0 };
+unsafe extern "C" fn host_ok(s: *mut Skb, p: *mut Packet) -> i32 {
+    let Some(p) = p.as_mut() else { return 0 };
     if p.icmp_error == 0 && p.echo != 1 && p.later == 0 {
         let f = rr_host.get(&flip(p.key));
         if !f.is_null() && (*f).out == p.input && (*f).index == p.ifindex && (*f).expires > p.now {
@@ -876,7 +867,7 @@ unsafe extern "C" fn host_ok(p: *const Packet) -> i32 {
             return 1;
         }
     }
-    allowed(p) as i32
+    allowed(s, p) as i32
 }
 
 #[inline(always)]
@@ -1256,7 +1247,7 @@ pub unsafe extern "C" fn rr_boot(s: *mut Skb) -> i32 {
     }
     p.host_input = 1;
     p.reply = 1;
-    if (p.icmp_error != 0 && related(s, p) == 2) || host_ok(p) != 0 {
+    if (p.icmp_error != 0 && related(s, p) == 2) || host_ok(s, p) != 0 {
         NEXT
     } else {
         DROP
@@ -1269,8 +1260,8 @@ fn drop_count(counter: &mut u64) -> i32 {
     DROP
 }
 #[inline(always)]
-unsafe fn host_verdict(s: *mut Skb, p: &Packet, stats: &mut Stats) -> i32 {
-    if host_ok(p) != 0 {
+unsafe fn host_verdict(s: *mut Skb, p: &mut Packet, stats: &mut Stats) -> i32 {
+    if host_ok(s, p) != 0 {
         if pmtu::apply(s, p, p.input, true, false) != 0 {
             return drop_count(&mut stats.error);
         }
@@ -1283,12 +1274,12 @@ unsafe fn host_verdict(s: *mut Skb, p: &Packet, stats: &mut Stats) -> i32 {
 // errors after restart). Never guess a missing reverse NAT mapping.
 #[no_mangle]
 #[inline(never)]
-unsafe extern "C" fn untracked(p: *mut Packet) -> i32 {
+unsafe extern "C" fn untracked(s: *mut Skb, p: *mut Packet) -> i32 {
     let Some(p) = p.as_mut() else { return 0 };
-    if !allowed(p) {
+    if !allowed(s, p) {
         return -1;
     }
-    let id = choose(p);
+    let id = choose(s, p);
     if id > 62 {
         return -1;
     }
@@ -1420,10 +1411,10 @@ pub unsafe extern "C" fn rr_forward(s: *mut Skb) -> i32 {
         policy(p);
     }
     if ok == NEW_FLOW {
-        ok = start_session(p)
+        ok = start_session(s, p)
     }
     if ok == 0 && p.cfg.strict == 0 {
-        ok = untracked(p)
+        ok = untracked(s, p)
     }
     if ok <= 0 {
         return match ok {

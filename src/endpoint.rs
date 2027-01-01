@@ -10,6 +10,9 @@ pub struct Rule {
     pub early: bool,
     pub source: Option<String>,
     pub destination: Option<String>,
+    #[serde(alias = "source_mac")]
+    pub mac: Option<String>,
+    pub destination_mac: Option<String>,
     pub protocol: Option<String>,
     pub output: String,
     pub dscp: Option<u8>,
@@ -79,6 +82,19 @@ fn endpoint(value: Option<&str>) -> Result<Endpoint> {
     Ok(Endpoint { addr, port })
 }
 
+pub fn mac_bytes(value: &str) -> Option<[u8; 6]> {
+    let mut bytes = [0; 6];
+    let mut parts = value.split(':');
+    for byte in &mut bytes {
+        let part = parts.next()?;
+        if part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        *byte = u8::from_str_radix(part, 16).ok()?;
+    }
+    parts.next().is_none().then_some(bytes)
+}
+
 pub fn words(ip: IpAddr) -> [u32; 4] {
     match ip {
         IpAddr::V4(a) => [u32::from_ne_bytes(a.octets()), 0, 0, 0],
@@ -94,10 +110,10 @@ pub fn words(ip: IpAddr) -> [u32; 4] {
 
 impl Rule {
     // Native ABI shared with struct filter in the BPF object.
-    pub fn encode(&self, action: u32) -> Result<[u32; 38]> {
+    pub fn encode(&self, action: u32) -> Result<[u32; 42]> {
         let a = endpoint(self.source.as_deref())?;
         let b = endpoint(self.destination.as_deref())?;
-        let mut w = [0u32; 38];
+        let mut w = [0u32; 42];
         let has_ports = a.port.is_some() || b.port.is_some() || self.not_destination_port.is_some();
         for (i, e) in [a, b].into_iter().enumerate() {
             let offset = i * 8;
@@ -177,6 +193,19 @@ impl Rule {
         if let Some(v) = self.host_input {
             w[37] = if v { 2 } else { 1 };
         }
+        // Match the first 12 Ethernet bytes as seen before egress rewriting.
+        let mut ethernet = [0u8; 12];
+        if let Some(value) = &self.mac {
+            ethernet[6..].copy_from_slice(&mac_bytes(value).context("invalid source MAC")?);
+            w[38] |= 1;
+        }
+        if let Some(value) = &self.destination_mac {
+            ethernet[..6].copy_from_slice(&mac_bytes(value).context("invalid destination MAC")?);
+            w[38] |= 2;
+        }
+        for (word, part) in w[39..].iter_mut().zip(ethernet.chunks_exact(4)) {
+            *word = u32::from_ne_bytes(part.try_into().unwrap());
+        }
         ensure!(
             w[20] != 0 || w[21] != 0 || has_ports || w[23..].iter().any(|&i| i != 0),
             "empty rule"
@@ -189,6 +218,35 @@ impl Rule {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mac_filters_use_wire_order_and_explicit_presence() {
+        let mut r = Rule {
+            mac: Some("02:aB:CD:00:00:01".into()),
+            destination_mac: Some("ff:ff:ff:ff:ff:ff".into()),
+            ..Default::default()
+        };
+        let encoded = r.encode(1).unwrap();
+        assert_eq!(encoded[38], 3);
+        let bytes: Vec<_> = encoded[39..].iter().flat_map(|w| w.to_ne_bytes()).collect();
+        assert_eq!(bytes, [255, 255, 255, 255, 255, 255, 2, 171, 205, 0, 0, 1]);
+        r.mac = None;
+        r.destination_mac = Some("00:00:00:00:00:00".into());
+        assert_eq!(r.encode(1).unwrap()[38], 2);
+        for bad in [
+            "",
+            "0:00:00:00:00:00",
+            "+0:00:00:00:00:00",
+            "ff:ff:ff:ff:ff:gg",
+            "00:00:00:00:00:00:00",
+            "de:ad:be:ef:00:01/32",
+        ] {
+            r.destination_mac = Some(bad.into());
+            assert!(r.encode(1).is_err());
+        }
+        let alias: Rule =
+            toml::from_str("source_mac='02:00:00:00:00:01'\noutput='direct'").unwrap();
+        assert_eq!(alias.encode(1).unwrap()[38], 1);
+    }
     fn make(a: &str, b: &str, proto: Option<&str>) -> Rule {
         Rule {
             source: Some(a.into()),

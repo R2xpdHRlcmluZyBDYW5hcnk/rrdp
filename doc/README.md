@@ -164,6 +164,8 @@ Both forwarding modes use TCX for local output. A cached local flow keeps its ex
 
 While local process rules are active, a separate socket creation hook records matching creator IDs. Transit traffic cannot match local UID, process or service conditions.
 
+MAC rules apply to both IPv4 and IPv6. For example, `{mac="02:00:00:00:00:21",protocol="udp",output="direct"}` selects direct routing for UDP from that source MAC. Transit rules see the received frame. Local output rules see the Ethernet header on the original egress. The address identifies the device on the current link. Traffic from another routed network shows the adjacent router’s MAC. MAC conditions never match on interfaces without an Ethernet header, such as TUN.
+
 ### Rule fields for both lists
 
 | Field | Template or example | Meaning |
@@ -173,6 +175,8 @@ While local process rules are active, a separate socket creation hook records ma
 | `destination`? | `"[2001:db8::1]:443"` | Destination endpoint. Use brackets for IPv6 with a port. Both endpoints must use the same address family when specified. |
 | `not_destination_port`? | `"8000-8010"` | Excludes a single port or an inclusive range. Ports span 0–65535. |
 | `protocol`? | `"tcp"` | `any`, `tcp`, `udp`, `dccp`, `sctp`, `udplite`, `icmp`, `icmpv6`, `gre`, `esp`, `ah` or a quoted number 0–255. Port filters require a port-bearing protocol. |
+| `mac`? | `"02:00:00:00:00:21"` | Source MAC, also accepted as `source_mac`. Six colon-separated hexadecimal byte pairs, case-insensitive. |
+| `destination_mac`? | `"02:00:00:00:00:01"` | Destination MAC. If both MAC fields are present, both must match. |
 | `dscp`? | `4` | Six-bit differentiated services code point, 0–63. |
 | `interface`? | `"eth1"` | Ingress device or the original egress for locally generated packets. |
 | `process`? | `"example"` | Socket creator’s Linux comm name, up to 15 ASCII bytes. Requires local socket tracking. |
