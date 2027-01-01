@@ -55,8 +55,19 @@ fn comm_key(bank: u32, name: &str) -> [u32; 5] {
     }
     key
 }
+// Config in bpf/src/wire.rs ends with a little-endian u64 revision.
+type ConfigWords = [u32; 34];
+
+fn advance_revision(config: &mut ConfigWords) -> Result<u64> {
+    let old = u64::from(config[32]) | (u64::from(config[33]) << 32);
+    let next = old.checked_add(1).context("routing revision exhausted")?;
+    config[32] = next as u32;
+    config[33] = (next >> 32) as u32;
+    Ok(next)
+}
+
 // Only prepare() creates a bank ready for a single selector update.
-pub(crate) struct Prepared([u32; 32]);
+pub(crate) struct Prepared(ConfigWords);
 
 pub(crate) fn capacity(s: &Snapshot, geo: &Database, limit: u32) -> Result<()> {
     // Class domains are disjoint. Count each category independently even
@@ -87,7 +98,7 @@ pub struct Fast {
     current: u32,
     socket_prog: Option<i32>,
     socket_link: Option<OwnedFd>,
-    config: [u32; 32],
+    config: ConfigWords,
     pub retry_links: bool,
     tc: i32,
     local: Option<i32>,
@@ -230,6 +241,8 @@ impl Fast {
             r.rpf(),
             m.local_max_mss.ipv4.into(),
             m.local_max_mss.ipv6.into(),
+            0,
+            0,
         ];
         let mut this = Self {
             #[cfg(feature = "dpdk")]
@@ -436,10 +449,13 @@ impl Fast {
     }
 
     pub(crate) fn publish(&mut self, prepared: Prepared, persisted: Result<()>) -> Result<()> {
-        let config = prepared.0;
+        let mut config = prepared.0;
         let selected = rules::commit_bank(self.current, config[0], persisted.is_ok());
         persisted?;
         ensure!(selected != self.current, "inactive bank required");
+        // The two banks are recycled. Invalidate per-CPU hits with a unique
+        // revision published in the same atomic hash update as the selector.
+        let _next = advance_revision(&mut config)?;
         // Attach before publication. A failed selector update drops the new
         // link and the old selector still controls every socket creation.
         let track = !self.banks[selected as usize].processes.is_empty();
@@ -467,7 +483,7 @@ impl Fast {
         }
         #[cfg(feature = "dpdk")]
         {
-            *rev += 1;
+            *rev = _next;
         }
         self.config = config;
         self.current = selected;
@@ -715,4 +731,23 @@ fn install_guard(iface: &str, r: &Routing, replace: bool) -> Result<()> {
     }
     info!("WAN guard attached on {iface}");
     Ok(())
+}
+
+#[cfg(test)]
+mod revision_tests {
+    use super::*;
+
+    #[test]
+    fn route_revision_never_reuses_a_live_value() {
+        let mut cfg = [0; 34];
+        cfg[0] = 1;
+        assert_eq!(advance_revision(&mut cfg).unwrap(), 1);
+        cfg[32] = u32::MAX;
+        assert_eq!(advance_revision(&mut cfg).unwrap(), 1u64 << 32);
+        assert_eq!((cfg[0], cfg[32], cfg[33]), (1, 0, 1));
+        cfg[32..].fill(u32::MAX);
+        let before = cfg;
+        assert!(advance_revision(&mut cfg).is_err());
+        assert_eq!(before, cfg);
+    }
 }

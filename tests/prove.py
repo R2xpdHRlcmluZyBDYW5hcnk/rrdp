@@ -1,5 +1,5 @@
 """Z3 proof obligations for the state machine, not a network order proof."""
-from z3 import Not, Bool, BitVec, Extract
+from z3 import Not, Bool, BitVec, Extract, BitVecSort, Concat, Function, IntSort
 from z3 import (And, BitVecs, BitVecVal, If, Ints, Or, Solver, UGT, UGE, unsat)
 
 def prove(name, assumptions, violation):
@@ -186,6 +186,41 @@ path = If(Or(And(admit, layers), late), chosen_path, main)
 lazy = If(tun, 0, If(fixed, gateway, If(reply, If(unchanged, path, original_peer), path)))
 prove('deferred policy and same-packet main path preserve next hop',
       [Not(And(admit, reply))], Or(lazy != eager, And(admit, path != policy_path)))
+
+# The TCX main-table cache stores only successful lookups. A snapshot is
+# immutable for a packet, and a slot belongs to the executing CPU. Model
+# the snapshot as an arbitrary function of publication, family and address.
+route_at = Function("route_at", BitVecSort(64), BitVecSort(32),
+                    BitVecSort(128), IntSort())
+published, saved = BitVecs("published saved", 64)
+family, saved_family = BitVecs("family saved_family", 32)
+addr, saved_addr = BitVecs("addr saved_addr", 128)
+hit = And(published != 0, saved == published, saved_family == family,
+          saved_addr == addr)
+expected = route_at(published, family, addr)
+stored = route_at(saved, saved_family, saved_addr)
+prove('exact route cache preserves lookup under arbitrary slot collisions',
+      [], If(hit, stored, expected) != expected)
+prove('initial or recycled bank cannot reuse stale route',
+      [Or(published == 0, published != saved)], hit)
+lo, hi = BitVecs('revision_low revision_high', 32)
+current = Concat(hi, lo)
+advanced = Concat(If(lo == -1, hi + 1, hi), lo + 1)
+prove('checked revision increment stays unique across low word carry',
+      [current != -1], Or(advanced != current + 1, Not(UGT(advanced, current))))
+
+# Direct reads address the same byte range as skb_load_bytes. The linear
+# prefix is part of the skb, and a split or out-of-range header always
+# delegates to the original helper. Model both as slices of the same skb.
+off, width, linear, skb, byte = Ints('offset width linear skb byte')
+bounds = [off >= 0, linear >= 0, linear <= skb,
+          Or(*[width == n for n in (2, 8, 20, 40)])]
+direct = And(off <= 4095, off + width <= linear)
+prove('direct TCX header bytes are within both linear and full packet',
+      bounds + [direct, byte >= 0, byte < width],
+      Or(off + byte >= linear, off + byte >= skb))
+prove('linear access or helper preserves read success',
+      bounds, Or(direct, off + width <= skb) != (off + width <= skb))
 
 # The two clearing ranges cover the entire private scratch record except cfg.
 # Check any 8-byte aligned layout satisfying begin()'s compile-time guards.

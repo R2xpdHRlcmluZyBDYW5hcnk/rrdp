@@ -55,6 +55,8 @@ For AF_PACKET boot preparation, make `tun`, `sch_ingress`, `cls_matchall` and `a
 
 In kernel mode, the same service waits for the WAN interface when early firewall rules are configured. It pins both TCX links before reporting readiness. The pins survive a process exit. Replacing the WAN triggers a new attachment once the interface is detected. Keep the WAN down until it is protected. For stable per-flow CPU placement, use `flow.mode = "rps"` with `rps_adaptive = false`. Adaptive mode requires unchanged receive counters and interface indices across the sampling interval before considering a CPU set change. Traffic arriving between samples and the actual write can still be reordered.
 
+TCX caches up to 32 source and 32 destination lookups per CPU for the main routing table. A hit requires the same address family, full address and published snapshot revision. Publishing a snapshot invalidates older hits. Policy routes and GeoIP have separate lookups. Connection tracking keeps its existing lifetime rules.
+
 <a id="changes"></a>
 
 ## Applying changes

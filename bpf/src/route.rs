@@ -93,6 +93,41 @@ unsafe fn lookup(p: &Packet, ip: Addr, class: u32) -> *mut Path {
     };
     rr_routes.get(&key)
 }
+// Per-CPU exact hits for the main routing table only. A full address
+// and the publication revision must match even after a bank is reused.
+record!(CachedPath {
+    revision: u64,
+    ip: Addr,
+    af: u32,
+    path: Path,
+    pad: u32
+});
+map!(rr_exact, u32, CachedPath, 6, 64);
+#[inline(always)]
+unsafe fn main_path(p: &Packet, ip: Addr, source: bool) -> *const Path {
+    // Keep source and destination in separate sets even on hash collisions.
+    let hash = (ip[0] ^ ip[1] ^ ip[2] ^ ip[3]).wrapping_mul(0x9e3779b9);
+    let k = (hash >> 27) + if source { 32 } else { 0 };
+    let slot = rr_exact.get(&k);
+    let rev = p.cfg.revision;
+    let af = p.key.af as u32;
+    if !slot.is_null()
+        && rev != 0
+        && (*slot).revision == rev
+        && (*slot).af == af
+        && same(ip, (*slot).ip)
+    {
+        return ptr::addr_of!((*slot).path);
+    }
+    let r = lookup(p, ip, 0);
+    if !r.is_null() && !slot.is_null() {
+        (*slot).ip = ip;
+        (*slot).af = af;
+        copy_words(ptr::addr_of_mut!((*slot).path), r);
+        (*slot).revision = rev;
+    }
+    r
+}
 #[inline(always)]
 unsafe fn port(p: &Packet, id: u32) -> *mut Port {
     rr_ports.get(&(p.cfg.bank * 64 + id))
@@ -166,6 +201,20 @@ fn be(a: u8, b: u8) -> u16 {
     u16::from_be_bytes([a, b])
 }
 
+// Read only the linear region, retaining skb_load_bytes for split headers
+// and long IPv6 extension chains. Bound the variable offset for the verifier.
+#[inline(always)]
+unsafe fn header<const N: usize>(s: *mut Skb, off: u32) -> Option<[u8; N]> {
+    let start = (*s).data as *const u8;
+    let end = (*s).data_end as *const u8;
+    if off <= 4095 {
+        let h = start.wrapping_add(off as usize);
+        if h.wrapping_add(N) <= end {
+            return Some(core::ptr::read_unaligned(h.cast::<[u8; N]>()));
+        }
+    }
+    bytes::<N>(s, off)
+}
 #[no_mangle]
 #[inline(never)]
 unsafe extern "C" fn decode(s: *mut Skb, p: *mut Packet) -> i32 {
@@ -173,7 +222,7 @@ unsafe extern "C" fn decode(s: *mut Skb, p: *mut Packet) -> i32 {
     let t = &mut p.key;
     let mut off;
     if (*s).protocol == IP {
-        let Some(h) = bytes::<20>(s, p.l2) else {
+        let Some(h) = header::<20>(s, p.l2) else {
             return -1;
         };
         if h[0] >> 4 != 4 || h[0] & 15 < 5 {
@@ -192,7 +241,7 @@ unsafe extern "C" fn decode(s: *mut Skb, p: *mut Packet) -> i32 {
         p.later = flags & 8191;
         p.fragkey.id = be(h[4], h[5]) as _;
     } else {
-        let Some(h) = bytes::<40>(s, p.l2) else {
+        let Some(h) = header::<40>(s, p.l2) else {
             return -1;
         };
         if h[0] >> 4 != 6 {
@@ -210,10 +259,9 @@ unsafe extern "C" fn decode(s: *mut Skb, p: *mut Packet) -> i32 {
             if !matches!(t.proto, 0 | 43 | 60 | 44) {
                 break;
             }
-            let mut ext = [0u8; 8];
-            if !load(s, off, &mut ext) {
+            let Some(ext) = header::<8>(s, off) else {
                 return -1;
-            }
+            };
             if t.proto == 44 {
                 if p.more != 0 || p.later != 0 {
                     return -1;
@@ -255,19 +303,22 @@ unsafe extern "C" fn decode(s: *mut Skb, p: *mut Packet) -> i32 {
     }
     let mut h = [0u8; 8];
     if ports(t.proto) || icmp(t) {
-        if available < 8 || !load(s, off, &mut h) {
+        if available < 8 {
             return -1;
         }
+        let Some(first) = header::<8>(s, off) else {
+            return -1;
+        };
+        h = first;
     }
     if ports(t.proto) {
         t.sport = be(h[0], h[1]);
         t.dport = be(h[2], h[3]);
         p.port_len = 8;
         if t.proto == 6 {
-            let mut b = [0u8; 2];
-            if !load(s, off + 12, &mut b) {
+            let Some(b) = header::<2>(s, off + 12) else {
                 return -1;
-            }
+            };
             p.flags = (b[1] & 23) as _;
             p.port_len = (b[0] >> 4) as u32 * 4;
             if p.port_len < 20 || available < p.port_len {
@@ -756,7 +807,7 @@ unsafe fn send_port(s: *mut Skb, p: &Packet, out: &Port, nh: Addr) -> i32 {
 }
 #[inline(always)]
 unsafe fn local_dst(p: &mut Packet) -> bool {
-    if let Some(dst) = lookup(p, p.key.dst, 0).as_ref() {
+    if let Some(dst) = main_path(p, p.key.dst, false).as_ref() {
         copy_words(&mut p.path, dst)
     }
     let a = p.key.dst[0].to_be();
@@ -831,7 +882,7 @@ pub unsafe extern "C" fn rr_local(s: *mut Skb) -> i32 {
     {
         return NEXT;
     }
-    let Some(src) = lookup(p, p.key.src, 0).as_ref() else {
+    let Some(src) = main_path(p, p.key.src, true).as_ref() else {
         return NEXT;
     };
     if src.kind != 2 {
@@ -1363,7 +1414,7 @@ pub unsafe extern "C" fn rr_forward(s: *mut Skb) -> i32 {
         return host_verdict(s, p, stats);
     }
     if decision::check_source(local, p.cfg.rpf) {
-        let bits = match lookup(p, p.key.src, 0).as_ref() {
+        let bits = match main_path(p, p.key.src, true).as_ref() {
             Some(src) if !matches!(src.kind, 2 | 4) => 1 + 2 * (src.id == p.input) as u32,
             _ => 0,
         };
@@ -1462,7 +1513,7 @@ pub unsafe extern "C" fn rr_forward(s: *mut Skb) -> i32 {
                 nh = p.path.via
             }
         } else if p.reply != 0 {
-            if let Some(rt) = lookup(p, dst, 0).as_ref() {
+            if let Some(rt) = main_path(p, dst, false).as_ref() {
                 if rt.id == id {
                     nh = rt.via
                 }

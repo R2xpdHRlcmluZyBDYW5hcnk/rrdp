@@ -61,7 +61,8 @@ record!(Config {
     cache: u32,
     rpf: u32,
     local4: u32,
-    local6: u32
+    local6: u32,
+    revision: u64
 });
 record!(Filter {
     src: Addr,
