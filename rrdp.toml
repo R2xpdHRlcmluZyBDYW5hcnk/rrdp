@@ -45,8 +45,8 @@ key = "five_tuple"
 # Missing interfaces are retried. Traffic bound to an unavailable output is dropped.
 [routing]
 enabled = true
-lan = "eth1"
-wan = "eth0"
+# Optional set of persistent interfaces, in any order. Also scopes kernel qdisc.
+managed_interfaces = ["eth0", "eth1"]
 local_output = true
 auto_interfaces = true
 import_policy = true
@@ -73,7 +73,7 @@ rules = [
     {geoip="geoip:private",output="direct"},
     {geoip="geoip:cn",output="direct"},
 ]
-# Keys are logical names. WAN follows the main routing table snapshot.
+# Keys are logical names. The direct action follows the route snapshot.
 # For another egress add [routing.outputs.alternate] with a unique id.
 [routing.outputs.uplink]
 id = 1
@@ -99,7 +99,7 @@ adjust_mss = {}
 # Additional limit on locally originated SYN and SYN-ACK only.
 local_max_mss = { ipv4 = 0, ipv6 = 0 }
 
-# Optional access policy in examples/one-way.toml. Absent policy allows both directions.
+# Optional access policy in examples/one-way.toml. Absent policy allows all managed interfaces.
 [routing.conntrack]
 sessions = 65536
 prefixes = 131072
@@ -119,6 +119,8 @@ nat_port_max = 65535
 nat_attempts = 16
 
 [routing.relay_io]
+# Only used by the relay broker. Downstream first, upstream second.
+ports = ["eth1", "eth0"]
 # Maximum time for the delegated IPv6 probe send acknowledgement.
 probe_timeout_ms = 250
 enabled = false

@@ -304,7 +304,7 @@ impl Ports {
         };
         let mut names = BTreeSet::new();
         if cfg.routing.enabled {
-            names.extend([&cfg.routing.lan, &cfg.routing.wan]);
+            names.extend(&cfg.routing.managed_interfaces);
         }
         if cfg.flow.enabled {
             names.extend(&cfg.flow.interfaces);

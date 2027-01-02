@@ -37,7 +37,7 @@
 
 两个顶层字段都放在第一个表之前，省略时采用模板默认值。每个字段可独立设为 `"system"`，由系统管理对应功能。变更需要 `rrdp restart`。DPDK 模式解析但不应用这两项。
 
-`fq` 在不同流之间调度，支持本机套接字指定发包节奏。`fq_codel` 结合公平调度与持续排队延迟控制。两者都不限制链路总带宽。管理范围包括启用路由时的 LAN、WAN 和启用收包分流时的 `flow.interfaces`。服务启动及接口出现时通过 `tc` 检查队列。单队列网卡使用根队列，多队列网卡保留 `mq` 结构，按发送队列配置子队列。内核自动创建的 `mq 0:` 需要先换成带句柄的 `mq`。切换时可能丢弃队列中的包。
+`fq` 在不同流之间调度，支持本机套接字指定发包节奏。`fq_codel` 结合公平调度与持续排队延迟控制。两者都不限制链路总带宽。管理范围包括启用路由时的 `routing.managed_interfaces` 和启用收包分流时的 `flow.interfaces`。服务启动及接口出现时通过 `tc` 检查队列。单队列网卡使用根队列，多队列网卡保留 `mq` 结构，按发送队列配置子队列。内核自动创建的 `mq 0:` 需要先换成带句柄的 `mq`。切换时可能丢弃队列中的包。
 
 服务接管系统自动分配的 `pfifo_fast`、`fq`、`fq_codel`，跳过 `noqueue` 和其他自定义队列树。显式配置过队列的接口应先检查 `tc -s qdisc show dev eth0`。服务停止时通过恢复日志撤销仍由它管理的队列。原有带句柄的 `mq` 以独立句柄恢复默认子队列。保留句柄 `4000:` 至 `5fff:` 和 `7000:` 供服务使用。
 
@@ -47,13 +47,14 @@ BBR 通过 cgroup v2 的 eBPF sockops 在 TCP 主动或被动连接建立时设�
 
 ## DPDK 端口
 
-[AF_PACKET 样例](../examples/ports.toml) 和 [PCI 样例](../examples/ports-pci.toml) 分别展示 `/etc/rrdp/ports.toml` 的两种写法。各数组顺序均为 LAN 在前、WAN 在后。`routing` 中的逻辑名称会分配给 TAP 接口，物理设备名称须与 TAP 区分。
+[AF_PACKET 样例](../examples/ports.toml) 和 [PCI 样例](../examples/ports-pci.toml) 分别展示 `/etc/rrdp/ports.toml` 的两种写法。`tap`、`wire`、`mac` 和可选的 `prepare_pci` 数组按位置对应。数组顺序不决定选路优先级。物理口和 TAP 须使用不同名称。
 
 ### `ports.toml`
 
 | 字段 | 模板值或示例 | 含义 |
 | --- | --- | --- |
 | `backend` | `"af_packet"` | `"af_packet"` 使用 Linux r8169 驱动。`"pci"` 需要已绑定 `uio_pci_generic` 的 RTL8125。程序不会自动切换驱动。 |
+| `tap` | `["eth1", "eth0"]` | 两个不同的 TAP 接口名。每个接口应列入 `routing.managed_interfaces` 或声明为命名出口。 |
 | `wire` | `["rrlan", "rrwan"]` | AF_PACKET 使用两个收包接口名，PCI 使用两个 `dddd:bb:ss.f` 格式的地址。 |
 | `mac` | `["02:00:00:00:01:01", "02:00:00:00:02:01"]` | 两个不同的非零单播以太网地址。若配置了克隆 MAC，使用实际生效的克隆值。 |
 | `prepare_pci`? | `["0000:01:00.0", "0000:02:00.0"]` | 仅用于 `serve` 的 AF_PACKET 模式。两个 PCI 地址指定允许改名和隔离的物理端口。外部已准备好端口时省略。测试值 `"veth"` 仅限独立网络命名空间中的虚拟接口对。 |
@@ -80,7 +81,7 @@ systemd 的 `AllowedCPUs=` 和 `CPUAffinity=` 会限制进程可用范围。`mon
 | 字段 | 模板值或示例 | 含义 |
 | --- | --- | --- |
 | `enabled` | `true` | 允许按负载迁移活跃、独占且可写亲和性的网卡中断。对 PCI 轮询队列无效。 |
-| `interfaces` | `["eth0", "eth1"]` | 不重复的接口名，启用时列表非空。AF_PACKET 会把逻辑 LAN、WAN 名称映射到物理口。 |
+| `interfaces` | `["eth0", "eth1"]` | 不重复的接口名，启用时列表非空。AF_PACKET 会把 TAP 接口名映射到物理口。 |
 | `busy_percent` | `50` | 源 CPU 忙碌率下限，百分比，范围 0 至 100。 |
 | `gap_points` | `20` | 源核和目标核的负载差下限，1 至 100 个百分点。 |
 | `consecutive` | `2` | 同一绑定连续满足迁移条件的采样次数，至少 1 次。 |
@@ -121,8 +122,7 @@ IRQ 和 flow 接口名为 1 至 15 个 ASCII 字母、数字、点、下划线�
 | 字段 | 模板值或示例 | 含义 |
 | --- | --- | --- |
 | `enabled` | `true` | 启用策略路由及状态表。DPDK 模式下必须开启。 |
-| `lan` | `"eth1"` | 逻辑内网接口，保留端口编号为 0，不得与 WAN 或任何出口重复。 |
-| `wan` | `"eth0"` | 逻辑外网接口，必须有且仅有一个命名出口使用它。 |
+| `managed_interfaces`? | `["eth0", "eth1"]` | 长期管理的接口名列表，顺序任意，默认空。接口暂时缺失或停用时仍保留编号。命名出口也保留编号。 |
 | `local_output` | `true` | 在本机发包时应用策略。Linux 须先选出经过受管接口的路由。仅经过回环的报文不会到达此挂点。 |
 | `auto_interfaces` | `true` | 自动发现已启用的以太网、网桥和隧道，跳过网桥从接口及 DPDK 物理收包口。 |
 | `import_policy` | `true` | 导入首条无标记 main 查询之前、源为 all 的简单 Linux fwmark 和掩码规则。双栈合计最多 16 层，表号 1 至 252。其余选择条件可能被跳过。 |
@@ -133,8 +133,8 @@ IRQ 和 flow 接口名为 1 至 15 个 ASCII 字母、数字、点、下划线�
 | `forward_ipv6` | `false` | 为真时将 `net.ipv6.conf.all.forwarding` 设为 1，可能改变 Linux 处理路由通告的方式。 |
 | `default_output` | `"direct"` | 未匹配新流的出口。`"direct"` 查路由，指定名称则选择相应出口。`"block"` 仅用于规则。 |
 | `rules` | `[ … ]` | 按顺序匹配的分流规则，最多 256 条，允许空列表。见[匹配字段](#rules)。 |
-| `outputs` | `[routing.outputs.uplink]` | 出口名到接口记录的映射。名称唯一，保留 `direct` 和 `block`。 |
-| `firewall`? | `[routing.firewall]` | 省略时允许两端发起新连接，关闭严格检查。[单向防火墙示例](../examples/one-way.toml) 是可追加一次的配置段。 |
+| `outputs`? | `[routing.outputs.uplink]` | 出口名到接口记录的映射。名称唯一，保留 `direct` 和 `block`。 |
+| `firewall`? | `[routing.firewall]` | 省略时允许所有受管接口发起新连接，关闭严格检查。[单向防火墙示例](../examples/one-way.toml) 是可追加一次的配置段。 |
 | `pmtu`? | `[routing.pmtu]` | 路径 MTU 及 TCP 分段限制。整表省略时使用内置模板。 |
 | `conntrack` | `[routing.conntrack]` | 连接、前缀、分片及 NAT 限制。 |
 | `relay_io` | `[routing.relay_io]` | 控制套接字与允许接入的中继服务。 |
@@ -146,6 +146,10 @@ IRQ 和 flow 接口名为 1 至 15 个 ASCII 字母、数字、点、下划线�
 | `max_bytes` | `67108864` | 数据库大小上限，单位字节。本地读取也受此限制，模板允许 64 MiB。 |
 | `url` | `geoip.dat` | [模板](../rrdp.toml) 中的 HTTPS 数据地址。文件须包含用到的全部分组。 |
 | `checksum_url` | `geoip.dat.sha256sum` | 与数据库配套的 SHA-256 摘要 HTTPS 地址。验证失败时继续使用当前数据。 |
+
+所有接口使用同一套规则。内核模式下，启用自动发现且只用 `direct` 时，可以省略固定接口列表和命名出口。关闭自动发现时，需显式声明参与转发的接口。命名出口也能接收流量。受管、自动发现、命名出口和中继接口合并去重后最多占用 63 个端口编号。
+
+新建转发连接命中 `output = "direct"` 时，rrdp 使用路由快照，先看已导入且匹配的策略路由，再查主路由表。同一张表内优先匹配更具体的前缀。没有可用路由时丢弃。本机发包命中 `direct` 时保留 Linux 已选的接口。需要固定出口时写出口名，例如 `output = "uplink"`。重定向到以太网接口且未填写网关时，优先使用该接口的匹配路由或默认网关，否则尝试在该链路上解析目的地址。指定出口缺失时不会改走其他接口。
 
 ### `[routing.outputs.NAME]`
 
@@ -170,7 +174,7 @@ IRQ 和 flow 接口名为 1 至 15 个 ASCII 字母、数字、点、下划线�
 | --- | --- | --- |
 | `default` | `"drop"` | 新流量未匹配规则时，`"allow"` 放行，`"drop"` 丢弃。 |
 | `strict` | `true` | 加强 TCP 状态及 ICMP 回显报文检查。 |
-| `rules` | `[ … ]` | 最多 256 条有序访问规则。每条选择 `"allow"` 或 `"drop"`。 |
+| `rules` | `[ … ]` | 最多 256 条有序访问规则。每条须填写 `action = "allow"` 或 `action = "drop"`。 |
 
 同一条规则中的条件必须同时成立，每个列表取首个匹配项。防火墙先决定是否接纳新连接，分流再选择出口。已建立的会话可能沿用原出口。每条规则都需要条件和动作。
 
@@ -180,11 +184,12 @@ IRQ 和 flow 接口名为 1 至 15 个 ASCII 字母、数字、点、下划线�
 
 同一条 MAC 规则同时适用于 IPv4 和 IPv6。例如，`{mac="02:00:00:00:00:21",protocol="udp",output="direct"}` 让来自该源 MAC 的 UDP 流量直连。转发流量匹配收到的以太网帧，本机出站匹配选路前出口上的帧。MAC 地址只标识当前二层链路上的设备，经过另一台路由器时看到的是相邻路由器的地址。TUN 等没有以太网头的接口跳过带 MAC 条件的规则。
 
-### 两个列表共用的规则字段
+### 规则字段
 
 | 字段 | 模板值或示例 | 含义 |
 | --- | --- | --- |
-| `output` | `"direct"` | 分流使用 `"direct"`、`"block"` 或出口名。防火墙使用 `"allow"` 或 `"drop"`。 |
+| `output` | `"direct"` | 仅用于 `routing.rules`，必填。可选 `"direct"`、`"block"` 或命名出口。 |
+| `action` | `"allow"` | 仅用于 `routing.firewall.rules`，必填。可选 `"allow"` 或 `"drop"`。 |
 | `source`? | `"192.0.2.0/24:1024-65535"` | 源 IP、CIDR 网段或通配符，可附单个端口或闭区间。 |
 | `destination`? | `"[2001:db8::1]:443"` | 目标端点。IPv6 带端口时用方括号。两端都指定地址时必须同属一个地址族。 |
 | `not_destination_port`? | `"8000-8010"` | 排除一个端口或一个闭区间。端口范围为 0 至 65535。 |
@@ -203,9 +208,9 @@ IRQ 和 flow 接口名为 1 至 15 个 ASCII 字母、数字、点、下划线�
 | `host_input`? | `true` | 匹配发给路由器的报文。为假时排除本机入站。 |
 | `icmp_type`? | `134` | 类型号 0 至 255，须指定 ICMP 或 ICMPv6。 |
 | `hop_limit`? | `255` | 精确匹配 IPv4 TTL 或 IPv6 跳数限制，范围 0 至 255。 |
-| `early`? | `false` | 也在开机 WAN 防护中安装该防火墙规则。须指定 WAN 接口和 `host_input=true`，不能使用 GeoIP、服务、进程或直连条件。 |
+| `early`? | `false` | 同时在指定接口的启动防护中安装这条防火墙规则。须指定 `interface` 和 `host_input=true`，不能使用 GeoIP、服务、进程或直连条件。 |
 
-在完整样例中，`eth1` 收到从 `192.0.2.25:50000` 到 `198.51.100.10:443` 的 TCP SYN，首先命中 LAN 放行规则。源端口在 1024 至 65535 内且目的地址和端口符合隧道规则，因此选择 `tun0`。如果目的端口不同，则继续检查后续规则。
+在完整样例中，`eth1` 收到从 `192.0.2.25:50000` 到 `198.51.100.10:443` 的 TCP SYN，首先命中 `eth1` 放行规则。源端口在 1024 至 65535 内且目的地址和端口符合隧道规则，因此选择 `tun0`。如果目的端口不同，则继续检查后续规则。
 
 <a id="state"></a>
 
@@ -271,6 +276,7 @@ IRQ 和 flow 接口名为 1 至 15 个 ASCII 字母、数字、点、下划线�
 | 字段 | 模板值或示例 | 含义 |
 | --- | --- | --- |
 | `enabled` | `false` | 开启本地监听以接收中继注册。两个中继都未启动时，rrdp 也能启动。 |
+| `ports`? | `["eth1", "eth0"]` | 启用中继套接字时必填，依次填写下游和上游接口。方向用于中继注册与 ARP 代理，不参与路由选路。 |
 | `socket` | `"rrdp.control"` | 抽象 Unix 套接字名，不带显示用的前缀 `@`。与中继单元的 `RELAY_IO_SOCKET` 一致。 |
 | `socket_context` | `""` | 可选 SELinux 套接字创建上下文，空值使用域的默认标签。 |
 | `ipv4_service` | `"ipv4-relay.service"` | 允许申请 IPv4 角色的 `system.slice` 服务单元。 |

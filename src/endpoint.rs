@@ -14,7 +14,8 @@ pub struct Rule {
     pub mac: Option<String>,
     pub destination_mac: Option<String>,
     pub protocol: Option<String>,
-    pub output: String,
+    pub output: Option<String>,
+    pub action: Option<String>,
     pub dscp: Option<u8>,
     pub interface: Option<String>,
     pub process: Option<String>,
@@ -252,7 +253,7 @@ mod tests {
             source: Some(a.into()),
             destination: Some(b.into()),
             protocol: proto.map(String::from),
-            output: "out".into(),
+            output: Some("out".into()),
             ..Default::default()
         }
     }

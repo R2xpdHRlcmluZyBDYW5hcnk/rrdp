@@ -431,3 +431,67 @@ fn tcp_ack_shortcut_and_reverse_authorization_match_tables() {
         assert_eq!(live, crate::rules::permit(true, k == 15, false, false));
     }
 }
+
+#[test]
+fn independent_ports_and_rule_syntax() {
+    let base = TEMPLATE.replace("auto_interfaces = true", "auto_interfaces = false");
+    let named = base.replace(
+        "onlink=true,output=\"direct\"",
+        "interface=\"eth0\",output=\"uplink\"",
+    );
+    let cfg = Config::parse(&named).unwrap();
+    let ports = cfg.routing.port_ids().unwrap();
+    assert_eq!(ports["eth0"], 1);
+    assert_eq!(ports["eth1"], 0);
+    let order = named.replace(
+        r#"managed_interfaces = ["eth0", "eth1"]"#,
+        r#"managed_interfaces = ["eth1", "eth0"]"#,
+    );
+    assert_eq!(cfg, Config::parse(&order).unwrap());
+    let with_acl = format!("{base}\n{}", include_str!("../examples/one-way.toml"));
+    assert!(Config::parse(&with_acl).is_ok());
+    for bad in [
+        base.replace("[routing]", "[routing]\nlan = \"eth1\""),
+        base.replace("[routing]", "[routing]\nwan = \"eth0\""),
+        base.replace("managed_interfaces = [", "managed_interfaces = [\"eth0\","),
+        base.replace("onlink=true", "interface=\"missing\""),
+        base.replace("onlink=true", "onlink=true,action=\"drop\""),
+        base.replace("output=\"direct\"", "action=\"allow\""),
+        with_acl.replace("action=\"allow\"", "output=\"allow\""),
+        with_acl.replace("action=\"allow\"", "action=\"drop\",output=\"direct\""),
+        with_acl.replace("action=\"allow\"", "action=\"block\""),
+        with_acl.replace("host_input=true,", ""),
+        with_acl.replace("interface=\"eth0\",host_input", "host_input"),
+    ] {
+        assert!(Config::parse(&bad).is_err());
+    }
+}
+
+#[test]
+fn direct_only_and_capacity() {
+    let mut cfg: toml::Value = toml::from_str(TEMPLATE).unwrap();
+    let r = cfg["routing"].as_table_mut().unwrap();
+    r.remove("managed_interfaces");
+    r.remove("outputs");
+    r.get_mut("relay_io")
+        .unwrap()
+        .as_table_mut()
+        .unwrap()
+        .remove("ports");
+    let text = toml::to_string(&cfg).unwrap();
+    assert!(Config::parse(&text)
+        .unwrap()
+        .routing
+        .port_ids()
+        .unwrap()
+        .is_empty());
+    cfg["routing"]["relay_io"]["enabled"] = true.into();
+    assert!(Config::parse(&toml::to_string(&cfg).unwrap()).is_err());
+    let mut r = Config::parse(TEMPLATE).unwrap().routing;
+    r.managed_interfaces = (0..62).map(|n| format!("v{n}")).collect();
+    r.validate().unwrap();
+    let ids = r.port_ids().unwrap();
+    assert_eq!(ids.values().copied().collect::<Set>(), (0..=62).collect());
+    r.managed_interfaces.push("extra".into());
+    assert!(r.validate().is_err());
+}

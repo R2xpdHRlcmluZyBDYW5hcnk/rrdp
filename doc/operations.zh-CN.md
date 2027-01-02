@@ -28,7 +28,7 @@ rrdp plan /etc/rrdp/config.toml
 
 `forwarding = "kernel"` 时，Linux 直接管理物理接口，TCX 程序负责路由，可以通过 XDP 或 RPS 分配收包处理。旧配置省略 `forwarding` 时也会选择此模式。
 
-`forwarding = "dpdk"` 时，物理口收发以太网帧，Linux 使用两个以逻辑 LAN 和 WAN 命名的 TAP 虚拟网卡。满足条件的普通单播流量由 DPDK 直接转发。本机流量、虚拟出口、分片、控制协议和邻居未解析等情况经 TAP 和 TCX 处理，共享策略及连接状态。此路径不使用 AF_XDP。每条收发队列由单一线程负责。
+`forwarding = "dpdk"` 时，物理口收发以太网帧，Linux 使用两个由 `ports.toml` 中的 `tap` 命名的虚拟网卡。满足条件的普通单播流量由 DPDK 直接转发。本机流量、虚拟出口、分片、控制协议和邻居未解析等情况经 TAP 和 TCX 处理，共享策略及连接状态。此路径不使用 AF_XDP。每条收发队列由单一线程负责。
 
 DPDK 按 `monitor.cpus` 的有效逻辑 CPU 数量为每个端口申请收发队列对，TAP 最多 64 对。多队列模式下，线程按 CPU 编号升序绑定，每个线程负责两侧物理口和两个 TAP 上同一编号的队列。CPU 编号须小于 1024。只有一对队列时，一个线程处理双向流量，若有多个 CPU 则由两个线程按方向分工。工作线程继承服务的调度优先级。持续轮询会占用同核任务的执行时间。
 
@@ -40,26 +40,30 @@ DPDK 按 `monitor.cpus` 的有效逻辑 CPU 数量为每个端口申请收发队
 
 ## DPDK 端口准备
 
-[AF_PACKET](../examples/ports.toml) 和 [PCI](../examples/ports-pci.toml) 样例都按 LAN、WAN 的顺序排列。选择一份作为 `/etc/rrdp/ports.toml` 并替换示例值。切换网卡归属可能断开 SSH，切换前需准备恢复通道，保存接口名、MAC、网络配置、路由、卸载设置和过滤器。
+[AF_PACKET](../examples/ports.toml) 和 [PCI](../examples/ports-pci.toml) 样例按数组位置将物理口和 TAP 一一对应。选择一份作为 `/etc/rrdp/ports.toml` 并替换示例值。切换网卡归属可能断开 SSH，切换前需准备恢复通道，保存接口名、MAC、网络配置、路由、卸载设置和过滤器。
 
 物理网口缺失时，服务每两秒重新检查两个设备，并向 systemd 延长启动等待时间。没有重试次数上限，物理口一直缺失可能使网络启动一直等待。设备身份不符、名称冲突、端口占用或配置错误仍会导致启动失败。
 
-* **AF_PACKET** 保留 r8169。设置 `prepare_pci` 时，服务核对设备身份后对未启用且无地址的网卡改名，在启用网口前安装入口隔离。已准备的物理口可以复用。省略此项时需要外部完成准备。物理口 MTU 为 1500，无上层 master 和 IP 地址，关闭 GRO 和 IPv6 自动地址生成，接收全部组播，WAN 额外启用混杂模式。clsact 入口仅安装 `matchall skip_hw action drop`，防止 Linux 重复收到报文。
+* **AF_PACKET** 保留 r8169。设置 `prepare_pci` 时，服务核对设备身份后对未启用且无地址的网卡改名，在启用网口前安装入口隔离。已准备的物理口可以复用。省略此项时需要外部完成准备。物理口 MTU 为 1500，无上层 master 和 IP 地址，关闭 GRO 和 IPv6 自动地址生成，接收全部组播，第二个物理口额外启用混杂模式。clsact 入口仅安装 `matchall skip_hw action drop`，防止 Linux 重复收到报文。
 * **PCI** 需要两块预先绑定 `uio_pci_generic` 的 RTL8125、DMA 缓存一致性、物理地址模式和挂载于 `/dev/hugepages` 的大页。EAL 请求 64 或 128 MiB。UIO 没有 DMA 隔离，ARM64 上此路径仍属实验功能。rrdp 不切换 PCI 驱动，也不依赖 DKMS。
 
-AF_PACKET 开机准备需要提前提供 `tun`、`sch_ingress`、`cls_matchall` 和 `act_gact`。NetworkManager 忽略物理口，按接口名及驱动 `tun` 匹配并自动连接逻辑 LAN 和 WAN。配置 `tun.mode=tap`、`tun.pi=yes`、`tun.multi-queue=yes`、`tun.vnet-hdr=no`，对相应设备设置 `keep-configuration=no`。关闭旧以太网配置的自动连接，保留 LAN 地址、WAN DHCP 客户端标识、IPv6 设置和路由优先级。DHCP 续租及路由通告仍由网络管理器处理。
+AF_PACKET 开机准备需要提前提供 `tun`、`sch_ingress`、`cls_matchall` 和 `act_gact`。NetworkManager 忽略物理口，按接口名及驱动 `tun` 匹配并自动连接两个逻辑接口。配置 `tun.mode=tap`、`tun.pi=yes`、`tun.multi-queue=yes`、`tun.vnet-hdr=no`，对相应设备设置 `keep-configuration=no`。关闭旧以太网配置的自动连接，保留 LAN 地址、WAN DHCP 客户端标识、IPv6 设置和路由优先级。DHCP 续租及路由通告仍由网络管理器处理。
 
 ## 启动服务
 
-`rrdp.service` 在 `network-pre.target` 之前运行 `rrdp serve /etc/rrdp/config.toml`。启动前应停止冲突的路由服务及 irqbalance。存在早期规则时，主进程先安装 WAN 防护，再通知 systemd 可以开始配置网络。此时转发可能尚未就绪。`systemctl enable rrdp.service` 设置下次开机启动，准备完毕后也可用 `systemctl start rrdp.service` 启动。通过 `journalctl -u rrdp.service -b` 查看日志，核对地址、DHCP 租约、默认路由、DNS 及双栈连通性。DPDK 会先报告 `DPDK ports ready`，随后报告 `READY DPDK`。
+`rrdp.service` 在 `network-pre.target` 之前运行 `rrdp serve /etc/rrdp/config.toml`。启动前应停止冲突的路由服务及 irqbalance。存在早期规则时，主进程先为早期规则涉及的各个接口安装防护，再通知 systemd 可以开始配置网络。此时转发可能尚未就绪。`systemctl enable rrdp.service` 设置下次开机启动，准备完毕后也可用 `systemctl start rrdp.service` 启动。通过 `journalctl -u rrdp.service -b` 查看日志，核对地址、DHCP 租约、默认路由、DNS 及双栈连通性。DPDK 会先报告 `DPDK ports ready`，随后报告 `READY DPDK`。
 
-内核模式配置了早期防火墙规则时，主服务等待 WAN 接口出现，固定收发两个 TCX 链接后才向 systemd 报告就绪。进程退出后防护仍然保留。更换 WAN 时，服务检测到新接口后会重新挂载，挂载前应保持新接口停用。需要稳定分流时，可设置 `flow.mode = "rps"` 和 `rps_adaptive = false`。开启自适应后，只有采样间隔内接口编号和收包计数均未变化，才会考虑调整核心集合。采样结束到写入之间到达的报文仍有乱序的可能。
+每个配置了早期规则的接口独立固定收发两个 TCX 链接。等待缺失接口时，已出现的接口会先获得保护。进程退出后防护仍然保留。更换设备时，服务检测到新接口后会重新挂载，挂载前应保持新接口停用。需要稳定分流时，可设置 `flow.mode = "rps"` 和 `rps_adaptive = false`。开启自适应后，只有采样间隔内接口编号和收包计数均未变化，才会考虑调整核心集合。采样结束到写入之间到达的报文仍有乱序的可能。
 
 TCX 在每个 CPU 上分别缓存 32 条源地址和 32 条目的地址的主路由表查询结果。只有地址族、完整地址和路由快照版本都相同时才复用。发布新快照后自动失效。策略路由和 GeoIP 仍分别查询，连接表的保留方式不变。
 
 <a id="changes"></a>
 
 ## 配置变更
+
+**升级到 0.3.12 需要迁移配置并重启一次服务。** 升级前备份现有文件，删除 `routing.lan` 和 `routing.wan`。把原有接口名填入 `routing.managed_interfaces`，保留队列管理范围和端口编号预留。命名出口和路由规则原样保留。防火墙规则中的 `output` 改为 `action`，逐条核对早期防护规则指定的接口。新版会拒绝旧字段。
+
+使用 DPDK 时，在 `ports.toml` 中按物理口顺序填写 `tap`。使用委托中继时，按下游、上游的顺序填写 `routing.relay_io.ports`。启动前用新版执行 `rrdp check /etc/rrdp/config.toml`，另行核对 DPDK 端口映射。旧进程无法用 `reload` 切换到新版配置格式。
 
 | 命令 | 生效方式 |
 | --- | --- |
@@ -68,9 +72,9 @@ TCX 在每个 CPU 上分别缓存 32 条源地址和 32 条目的地址的主路
 
 热加载支持 `routing.rules`、`routing.default_output`、现有防火墙中的普通规则、`monitor.log_level` 和 `monitor.report_samples`。没有早期规则时还可以修改防火墙默认动作。可以增删进程名和调整规则顺序。新登记的进程名只对登记后创建的套接字生效。持续登记的名称在规则重排后仍能匹配原有的套接字记录。新增 GeoIP 分组须在本地数据库中存在。分流变更用于新连接。访问策略仍可能阻断流量，包括管理流量。重载失败时，磁盘文件保留编辑后的内容。
 
-交换 IRQ 或分流接口列表的顺序、改写同一组显式 CPU 编号不会触发重启要求。若热加载因静态设置变化被拒绝，检查返回的字段名，并对照服务上次启动或成功重载时的配置。
+调整 `routing.managed_interfaces`、IRQ 或分流接口列表的顺序、改写同一组显式 CPU 编号不会触发重启要求。若热加载因静态设置变化被拒绝，检查返回的字段名，并对照服务上次启动或成功重载时的配置。
 
-其他改动需要重启，包括转发模式、设备身份、网口、早期防护、严格检查、CPU 设置、连接容量和中继套接字。重启可能重建 TAP 并中断连接。设置了 systemd `RestrictNetworkInterfaces=` 的服务可能仍引用旧接口编号，需在新 LAN 就绪后重启受影响的网关。重新连接后使用 `systemctl status rrdp.service` 及日志确认结果。预检无法保证实际网卡一定可用。切回内核模式前需恢复物理口名称、过滤器及网络配置。`rrdp restore` 只恢复已记录的 CPU 设置。使用 `rrdp unguard IFACE` 移除固定防护前应先准备其他 WAN 防护。
+其他改动需要重启，包括转发模式、设备身份、网口、早期防护、严格检查、CPU 设置、连接容量和中继套接字。重启可能重建 TAP 并中断连接。设置了 systemd `RestrictNetworkInterfaces=` 的服务可能仍引用旧接口编号，需在新接口就绪后重启受影响的网关。重新连接后使用 `systemctl status rrdp.service` 及日志确认结果。预检无法保证实际网卡一定可用。切回内核模式前需恢复物理口名称、过滤器及网络配置。`rrdp restore` 只恢复已记录的 CPU 设置。使用 `rrdp unguard IFACE` 移除固定防护前应先准备其他防护措施。
 
 <a id="relays"></a>
 

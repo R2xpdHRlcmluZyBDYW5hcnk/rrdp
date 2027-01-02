@@ -51,14 +51,16 @@ cargo test --locked
 cargo test --locked --features dpdk
 cargo build --locked
 sudo bash tests/egress.sh target/debug/rrdp
+sudo bash tests/interfaces.sh target/debug/rrdp
+sudo bash tests/kernel-boot.sh target/debug/rrdp
 bash tests/unit-order.sh
 verus --no-cheating --crate-type lib src/rules.rs
 verus --no-cheating --crate-type lib bpf/src/decision.rs
 python3 tests/prove.py
 python3 tests/prove-dpdk.py
 bin=target/x86_64-unknown-linux-gnu/release/rrdp
-sudo env POOL=0-3 CHECK_QUEUES=1 CHECK_IDLE=1 CHECK_RELOAD=1 bash tests/dpdk-lab.sh "$bin" dpdk
-sudo env POOL=0-3 CHECK_RELOAD=1 bash tests/dpdk-lab.sh "$bin" ebpf
+sudo env POOL=0-3 CHECK_QUEUES=1 CHECK_IDLE=1 CHECK_PORT_IDS=1 CHECK_RELOAD=1 bash tests/dpdk-lab.sh "$bin" dpdk
+sudo env POOL=0-3 CHECK_PORT_IDS=1 CHECK_RELOAD=1 bash tests/dpdk-lab.sh "$bin" ebpf
 ```
 
 The reload test holds a management connection and a forwarded TCP connection open. It exercises new flow policy, rejection of an invalid or incompatible batch, staging failure and recovery. The proof checks cover modeled state transitions and bank selection under serialized publication. They do not guarantee end-to-end availability.

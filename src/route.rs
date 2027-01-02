@@ -19,8 +19,8 @@ use std::{
 #[serde(deny_unknown_fields)]
 pub struct Routing {
     pub enabled: bool,
-    pub lan: String,
-    pub wan: String,
+    #[serde(default)]
+    pub managed_interfaces: Vec<String>,
     pub local_output: bool,
     pub auto_interfaces: bool,
     // Packet PMD capture interfaces are not L3 forwarding ports.
@@ -49,6 +49,7 @@ pub struct Routing {
     pub default_output: String,
     pub rules: Vec<crate::endpoint::Rule>,
 
+    #[serde(default)]
     pub outputs: BTreeMap<String, Output>,
 }
 #[derive(Deserialize, Clone, Debug, PartialEq)]
@@ -84,10 +85,15 @@ impl Routing {
             "bad GeoIP update configuration"
         );
         ensure!(
-            iface(&self.lan) && iface(&self.wan) && self.lan != self.wan,
-            "distinct LAN and WAN required"
+            self.managed_interfaces.iter().all(|n| iface(n))
+                && self
+                    .managed_interfaces
+                    .iter()
+                    .collect::<BTreeSet<_>>()
+                    .len()
+                    == self.managed_interfaces.len(),
+            "invalid or repeated managed interface"
         );
-
         ensure!(
             matches!(self.reverse_path.as_str(), "off" | "loose" | "strict"),
             "invalid reverse_path"
@@ -114,7 +120,7 @@ impl Routing {
 
         for out in self.outputs.values() {
             ensure!(
-                iface(&out.interface) && out.interface != self.lan && names.insert(&out.interface),
+                iface(&out.interface) && names.insert(&out.interface),
                 "invalid or repeated output interface"
             );
             ensure!(
@@ -128,7 +134,11 @@ impl Routing {
                 out.gateway6.parse::<Ipv6Addr>()?;
             }
         }
-        ensure!(names.contains(&self.wan), "WAN output required");
+        let ports = self.port_ids()?;
+        ensure!(
+            !self.enabled || self.auto_interfaces || !ports.is_empty(),
+            "routing requires at least one interface when discovery is disabled"
+        );
         ensure!(
             !self.outputs.contains_key("block") && !self.outputs.contains_key("direct"),
             "reserved output name"
@@ -136,18 +146,18 @@ impl Routing {
         for rule in self.all_rules() {
             if rule.early {
                 ensure!(
-                    rule.interface.as_ref() == Some(&self.wan)
+                    rule.interface.is_some()
                         && rule.host_input == Some(true)
                         && rule.geoip.is_none()
                         && rule.service.is_none()
                         && rule.process.is_none()
                         && rule.onlink.is_none(),
-                    "early rules must match WAN host input without dynamic dependencies"
+                    "early rules must specify an interface and match host input without dynamic dependencies"
                 );
             }
             if let Some(n) = &rule.interface {
                 ensure!(
-                    iface(n) && (self.auto_interfaces || &self.lan == n || names.contains(n)),
+                    iface(n) && (self.auto_interfaces || ports.contains_key(n)),
                     "unknown input interface"
                 );
             }
@@ -168,8 +178,15 @@ impl Routing {
         for rule in &self.rules {
             ensure!(!rule.early, "early only belongs to firewall rules");
             ensure!(
-                matches!(rule.output.as_str(), "block" | "direct")
-                    || self.outputs.contains_key(&rule.output),
+                rule.action.is_none(),
+                "routing rules require output and reject action"
+            );
+            let name = rule
+                .output
+                .as_ref()
+                .context("routing rule requires output")?;
+            ensure!(
+                matches!(name.as_str(), "block" | "direct") || self.outputs.contains_key(name),
                 "undefined route output"
             );
         }
@@ -200,11 +217,27 @@ impl Routing {
             .trim()
             .parse()?)
     }
-    pub fn wan_out(&self) -> &Output {
-        self.outputs
+    // Assign named exits first. Reserve all static slots, even while their
+    // links are absent. Rule order and hotplug never renumber these ports.
+    pub fn port_ids(&self) -> Result<BTreeMap<String, u32>> {
+        let mut ids: BTreeMap<_, _> = self
+            .outputs
             .values()
-            .find(|o| o.interface == self.wan)
-            .unwrap()
+            .map(|o| (o.interface.clone(), o.id))
+            .collect();
+        let used: BTreeSet<_> = ids.values().copied().collect();
+        let mut names: BTreeSet<_> = self.managed_interfaces.iter().collect();
+        if let Some(pair) = self.relay_io.active_ports()? {
+            names.extend(pair);
+        }
+        let mut free = (0..=62).filter(|i| !used.contains(i));
+        for name in names {
+            if !ids.contains_key(name) {
+                let id = free.next().context("too many L3 interfaces")?;
+                ids.insert(name.clone(), id);
+            }
+        }
+        Ok(ids)
     }
     fn decode(&self, bytes: &[u8]) -> Result<Database> {
         let mut db = Database::new();
@@ -360,8 +393,8 @@ impl Firewall {
         );
         for rule in &self.rules {
             ensure!(
-                matches!(rule.output.as_str(), "allow" | "drop"),
-                "firewall verdict"
+                rule.output.is_none() && matches!(rule.action.as_deref(), Some("allow" | "drop")),
+                "firewall rules require action = allow or drop and do not accept output"
             );
             rule.encode(1)?;
         }
@@ -552,9 +585,7 @@ fn snapshot(r: &Routing, previous: Option<&Snapshot>) -> Result<Snapshot> {
         services: service_ids(r)?,
         ..Default::default()
     };
-    let mut ids: BTreeMap<_, _> = std::iter::once((r.lan.clone(), 0))
-        .chain(r.outputs.values().map(|o| (o.interface.clone(), o.id)))
-        .collect();
+    let mut ids = r.port_ids()?;
     let devices = serde_json::from_str::<Vec<serde_json::Value>>(&ip("-j -d address show")?)?;
     if r.auto_interfaces {
         // A bridge is a single L3 port. Attaching its enslaved veths as
@@ -583,7 +614,7 @@ fn snapshot(r: &Routing, previous: Option<&Snapshot>) -> Result<Snapshot> {
             }
         }
         for name in pending {
-            let id = (1..=62)
+            let id = (0..=62)
                 .rev()
                 .find(|id| !ids.values().any(|v| v == id))
                 .context("too many L3 interfaces")?;
@@ -651,7 +682,7 @@ fn snapshot(r: &Routing, previous: Option<&Snapshot>) -> Result<Snapshot> {
         }
         port[8] |= 4 * u32::from(source_nat(&r.masquerade4_from, name))
             + 8 * u32::from(source_nat(&r.masquerade6_from, name));
-        // Stay attached across administrative down/up, including on the WAN.
+        // Stay attached across administrative down/up.
         // Leave the low four bits to address translation.
         if !dev["flags"]
             .as_array()
@@ -693,7 +724,7 @@ pub fn check_cache(r: &Routing) -> Result<()> {
 }
 
 pub struct Runtime {
-    guard: Option<u32>,
+    guard: fast::Guards,
     events: Option<std::os::fd::OwnedFd>,
     scanned: Instant,
     // An oversized pending snapshot must still count against the GeoIP
@@ -707,7 +738,7 @@ impl Runtime {
     pub fn start(
         r: &Routing,
         interval: std::time::Duration,
-        mut guard: Option<u32>,
+        mut guard: fast::Guards,
     ) -> Result<Self> {
         // Optional administrator settings for other host services. TCX is independent.
         for (key, manage) in [

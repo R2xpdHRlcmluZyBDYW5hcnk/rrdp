@@ -207,7 +207,7 @@ fn compatible(live: &Config, next: &Config) -> Result<()> {
                 .iter()
                 .filter(|v| v.early)
                 .eq(new.rules.iter().filter(|v| v.early)),
-            "early WAN protection changed, use rrdp restart"
+            "early interface protection changed, use rrdp restart"
         );
         if !old.rules.iter().any(|v| v.early) {
             old.default.clone_from(&new.default);
@@ -260,8 +260,7 @@ fn restart_fields(a: &Config, b: &Config) -> String {
         flow.slack_points,
         flow.key,
         routing.enabled,
-        routing.lan,
-        routing.wan,
+        routing.managed_interfaces,
         routing.local_output,
         routing.auto_interfaces,
         routing.import_policy,

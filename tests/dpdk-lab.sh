@@ -56,6 +56,19 @@ masquerade4=false
 masquerade6=false
 EOF
 sed 's/eth0/eth2/g' examples/one-way.toml >>/run/test.toml
+if [[ ${CHECK_PORT_IDS:-0} == 1 ]]; then
+    # Both TAPs have arbitrary nonzero IDs. No port has a reserved direction.
+    sed -i 's/^id = 1$/id = 29/' /run/test.toml
+    cat >>/run/test.toml <<'EOF'
+[routing.outputs.edge]
+id=17
+interface="eth1"
+gateway4=""
+gateway6=""
+masquerade4=false
+masquerade6=false
+EOF
+fi
 if [[ -n ${POLICY:-} ]];then
     test -s "$POLICY" && test -s "$GEO_DB"
     sed -e 's/"lan1"/"eth1"/g;s/"wan"/"eth2"/g' \
@@ -133,6 +146,7 @@ ip -n ns2 -6 addr add 2001:db8:3::1/128 dev lo nodad
 if [[ $mode == dpdk ]]; then
     cat >/run/ports.toml <<'EOF'
 backend="af_packet"
+tap=["eth1","eth2"]
 wire=["wire1","wire2"]
 mac=["02:00:00:00:01:01","02:00:00:00:02:01"]
 EOF
@@ -185,7 +199,7 @@ PY
     for i in {1..180};do grep -q 'DPDK ports ready' /run/log && break;kill -0 "$rpid";sleep .05;done
     grep -q 'DPDK ports ready' /run/log
     if [[ -z ${POLICY:-} ]]; then
-        awk '/WAN guard attached/{guard=NR} /DPDK ports ready/{exit !(guard && guard<NR)}' /run/log
+        awk '/Interface guard attached/{guard=NR} /DPDK ports ready/{exit !(guard && guard<NR)}' /run/log
         test -e /sys/fs/bpf/rrdp-65746832-in
         test -e /sys/fs/bpf/rrdp-65746832-out
     fi

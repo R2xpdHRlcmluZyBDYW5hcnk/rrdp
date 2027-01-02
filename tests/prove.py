@@ -324,12 +324,49 @@ prove('no RPS change with traffic or an incomplete sample', [remap],
       Or(Not(mapped), Not(complete), Not(same_id), Not(stable), Not(repeated)))
 
 # Model a single startup attempt. Each successful pin is a prerequisite
-# for returning from protect(), and a changed ifindex fails confirmation.
+# for each guarded interface, and a changed ifindex fails confirmation.
 early, present, pinned_in, pinned_out, confirmed, notified = [
     Bool('boot_' + k) for k in ('early','present','ingress','egress','confirmed','notified')]
 protected = And(present, pinned_in, pinned_out, confirmed)
 ready = And(notified, Or(Not(early), protected))
-prove('no early WAN readiness until both pins match', [early, ready], Not(protected))
+prove('no early interface readiness until both pins match', [early, ready], Not(protected))
+
+# For any set of up to 63 ports, no required interface may bypass readiness.
+from z3 import Array, BoolSort, Exists
+required = Array('guard_required', IntSort(), BoolSort())
+installed = Array('both_links_confirmed', IntSort(), BoolSort())
+port, witness = Ints('port witness')
+waiting_for_port = Exists([port], And(required[port], Not(installed[port])))
+prove('all requested guards are installed before readiness',
+      [Not(waiting_for_port), required[witness]], Not(installed[witness]))
+
+# For a new flow admitted by the firewall, choose the first hit (0 means
+# miss), then resolve direct against the original local port or the FIB.
+hit, default, fib, original_port, bound = Ints('hit default fib original_port named')
+local, known, usable = [Bool(s) for s in ('local_origin', 'known_route', 'port_up')]
+choices = [0 <= hit, hit <= 64, 1 <= default, default <= 64, default != 63,
+           0 <= fib, fib <= 62, 0 <= original_port, original_port <= 62]
+action = If(hit == 0, default, hit)
+exit_id = If(action != 64, action, If(local, original_port, If(known, fib, 65)))
+result = If(And(usable, exit_id <= 62), exit_id, 65)
+prove('local direct preserves the original kernel port',
+      choices + [action == 64, usable, local], result != original_port)
+prove('transit direct selects the resolved port regardless of ingress',
+      choices + [action == 64, usable, known, Not(local)], result != fib)
+prove('missing route, blocked traffic or unavailable exit never selects another port',
+      choices + [Or(And(action == 64, Not(known), Not(local)), action == 63, Not(usable))],
+      result != 65)
+prove('named output including an ingress-capable port overrides the table',
+      choices + [usable, bound == action, bound >= 1, bound <= 62], result != bound)
+# The relay stores each selected ID plus one, with zero denoting disabled.
+down, up, ingress, target = Ints('down_id up_id ingress_id target_id')
+ids = [And(i >= 0, i <= 62) for i in (down, up, ingress, target)]
+is_down = ingress + 1 == down + 1
+proxy = Bool('explicit_proxy_entry')
+answer = If(is_down, target + 1 == up + 1, proxy)
+prove('relay direction works for any distinct IDs including zero',
+      ids + [down != up, ingress != target],
+      answer != If(ingress == down, target == up, proxy))
 
 prior_stamp = If(UGT(t1, linear_time), t1, linear_time)
 prove('lazy choice maintains expiry and occupancy of always-writing model', [],

@@ -77,7 +77,7 @@ fn monitor(cfg: &mut Config, mode: &str, reload: Option<&reload::Server>) -> Res
         notify_guard()?;
         guard
     } else {
-        None
+        fast::Guards::new()
     };
     let mode = if service { "run" } else { mode };
     let pool = cfg.cpus()?;

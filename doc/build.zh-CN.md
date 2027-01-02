@@ -51,14 +51,16 @@ cargo test --locked
 cargo test --locked --features dpdk
 cargo build --locked
 sudo bash tests/egress.sh target/debug/rrdp
+sudo bash tests/interfaces.sh target/debug/rrdp
+sudo bash tests/kernel-boot.sh target/debug/rrdp
 bash tests/unit-order.sh
 verus --no-cheating --crate-type lib src/rules.rs
 verus --no-cheating --crate-type lib bpf/src/decision.rs
 python3 tests/prove.py
 python3 tests/prove-dpdk.py
 bin=target/x86_64-unknown-linux-gnu/release/rrdp
-sudo env POOL=0-3 CHECK_QUEUES=1 CHECK_IDLE=1 CHECK_RELOAD=1 bash tests/dpdk-lab.sh "$bin" dpdk
-sudo env POOL=0-3 CHECK_RELOAD=1 bash tests/dpdk-lab.sh "$bin" ebpf
+sudo env POOL=0-3 CHECK_QUEUES=1 CHECK_IDLE=1 CHECK_PORT_IDS=1 CHECK_RELOAD=1 bash tests/dpdk-lab.sh "$bin" dpdk
+sudo env POOL=0-3 CHECK_PORT_IDS=1 CHECK_RELOAD=1 bash tests/dpdk-lab.sh "$bin" ebpf
 ```
 
 重载测试保持一条管理连接和一条过境 TCP 连接，覆盖新流策略生效、拒绝无效或不兼容的改动、准备阶段失败及恢复。形式化检查覆盖模型中的状态转换和串行发布时的规则表选择，不能保证端到端可用性。

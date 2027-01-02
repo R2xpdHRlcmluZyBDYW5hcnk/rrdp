@@ -232,6 +232,7 @@ const LIMIT: usize = HEADER + 65535;
 #[derive(serde::Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
+    pub ports: Option<[String; 2]>,
     #[serde(default = "default_probe_timeout")]
     pub probe_timeout_ms: u32,
     pub enabled: bool,
@@ -244,11 +245,27 @@ fn default_probe_timeout() -> u32 {
     crate::policy::packaged(&["routing", "relay_io", "probe_timeout_ms"])
 }
 impl Settings {
+    pub fn active_ports(&self) -> Result<Option<&[String; 2]>> {
+        if !self.enabled {
+            return Ok(None);
+        }
+        Ok(Some(
+            self.ports
+                .as_ref()
+                .context("enabled relay_io requires ports")?,
+        ))
+    }
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.probe_timeout_ms > 0,
             "probe_timeout_ms must be positive"
         );
+        if let Some([down, up]) = &self.ports {
+            ensure!(
+                down != up && crate::route::iface(down) && crate::route::iface(up),
+                "invalid relay port pair"
+            );
+        }
         for name in [&self.socket, &self.ipv4_service, &self.ipv6_service] {
             ensure!(
                 !name.is_empty()
@@ -268,9 +285,9 @@ impl Settings {
 }
 pub fn start(r: &Routing, interval: Duration) -> Result<()> {
     let settings = r.relay_io.clone();
-    if !settings.enabled {
+    let Some(ports) = settings.active_ports()?.cloned() else {
         return Ok(());
-    }
+    };
     // The optional SELinux create context is per-thread. No other socket
     // inherits it, including when socket() fails.
     let create = || Socket::new(Domain::UNIX, Type::SEQPACKET, None);
@@ -288,7 +305,6 @@ pub fn start(r: &Routing, interval: Duration) -> Result<()> {
     };
     listener.bind(&socket2::SockAddr::unix(format!("\0{}", settings.socket))?)?;
     listener.listen(16)?;
-    let ports = [r.lan.clone(), r.wan.clone()];
     std::thread::Builder::new()
         .name("relay-io".into())
         .spawn(move || loop {

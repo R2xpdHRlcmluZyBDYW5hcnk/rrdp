@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from ipaddress import IPv6Address
 import os
 from pathlib import Path
+import resource
 import socket
 import struct
 import subprocess
@@ -23,7 +24,7 @@ def running(cmd, name):
     with path.open("w") as log:
         proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
         try:
-            yield path
+            yield path, proc.pid
             assert proc.poll() is None
         except Exception:
             print(path.read_text()[-1200:], file=sys.stderr)
@@ -61,7 +62,7 @@ def record(dst):
 
 # A failed kernel send must be acknowledged as a failure. Then check a real
 # worker triggered by each of several distinct upstream neighbor requests.
-with running(ROUTER, "router.log") as main_log:
+with running(ROUTER, "router.log") as (main_log, router_pid):
     # bind() makes the name visible before listen() sets SO_ACCEPTCON.
     wait(lambda: any(row.split()[3] == "00010000" and row.endswith("@" + NAME)
                      for row in Path("/proc/net/unix").read_text().splitlines()))
@@ -73,7 +74,7 @@ with running(ROUTER, "router.log") as main_log:
         assert peer.recv(16) == struct.pack("!i", 101)
         peer.sendall(record("2001:db8:1::2"))
         assert peer.recv(16) == bytes(4)
-    with running(RELAY, "real.log") as relay_log:
+    with running(RELAY, "real.log") as (relay_log, _):
         time.sleep(.8)
         for i in range(41, 47):
             dst = f"2001:db8:2::{i}"
@@ -82,7 +83,11 @@ with running(ROUTER, "router.log") as main_log:
             wait(lambda: dst in ip("neigh", "show", "dev", "eth1", "to", dst))
             wait(lambda: not temporary(dst))
         assert not relay_log.read_bytes()
-        assert not main_log.read_bytes()
+        # Startup reports the enforced address-space limit even at error level.
+        # Require the exact value and no additional output.
+        soft, hard = resource.prlimit(router_pid, resource.RLIMIT_AS)
+        assert 0 < soft == hard
+        assert main_log.read_bytes() == f"rrdp memory limit={soft} bytes (at most 50% of MemTotal)\n".encode()
         print("kernel status, real neighbor discovery and error-only logging PASS")
 
 
@@ -103,7 +108,7 @@ with channel() as server:
     server.bind("\0" + NAME)
     server.listen()
     peers = {}
-    with running(RELAY, "controlled.log") as relay_log:
+    with running(RELAY, "controlled.log") as (relay_log, _):
         for _ in range(8):
             register()
         reconnect = False

@@ -98,6 +98,7 @@ type Neighbors = HashMap<(usize, u8, [u32; 4]), [u8; 6]>;
 #[derive(Deserialize, PartialEq, Clone)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Ports {
+    tap: [String; 2],
     wire: [String; 2],
     mac: [String; 2],
     backend: Backend,
@@ -204,18 +205,27 @@ pub(crate) fn ports(cfg: &Config, path: &Path) -> Result<Ports> {
     let r = &cfg.routing;
     ensure!(r.enabled, "DPDK requires routing");
     ensure!(
-        ports.wire[0] != ports.wire[1]
+        ports.tap[0] != ports.tap[1]
+            && ports.tap.iter().all(|name| iface(name))
+            && ports.wire[0] != ports.wire[1]
             && ports.mac.iter().all(|m| mac(m).is_some())
             && mac(&ports.mac[0]) != mac(&ports.mac[1]),
         "invalid or duplicate DPDK ports"
     );
+    let ids = r.port_ids()?;
+    ensure!(
+        ports.tap.iter().all(|n| ids.contains_key(n)),
+        "each TAP must be a managed interface or named output"
+    );
     match ports.backend {
         Backend::AfPacket => {
             ensure!(
-                ports
-                    .wire
-                    .iter()
-                    .all(|w| iface(w) && w != &r.lan && w != &r.wan),
+                ports.wire.iter().all(|w| iface(w)
+                    && !ids.contains_key(w)
+                    && !r
+                        .acl()
+                        .iter()
+                        .any(|rule| rule.early && rule.interface.as_ref() == Some(w))),
                 "invalid capture names"
             );
             if let Some(slots) = &ports.prepare_pci {
@@ -242,10 +252,8 @@ impl Ports {
         if ports.backend == Backend::AfPacket {
             cfg.routing.capture = ports.wire.to_vec();
             for name in &mut cfg.irq.interfaces {
-                if *name == cfg.routing.lan {
-                    name.clone_from(&ports.wire[0]);
-                } else if *name == cfg.routing.wan {
-                    name.clone_from(&ports.wire[1]);
+                if let Some(i) = ports.tap.iter().position(|tap| tap == name) {
+                    name.clone_from(&ports.wire[i]);
                 }
             }
         }
@@ -259,7 +267,9 @@ pub(crate) fn run(
     let service = reload.is_some();
     ports.map_capture(cfg);
     let r = &cfg.routing;
-    let names = [r.lan.clone(), r.wan.clone()];
+    let names = ports.tap.clone();
+    let ids = r.port_ids()?;
+    let pair = [ids[&names[0]], ids[&names[1]]];
     ensure!(r.enabled, "routing required");
     let pool = cfg.cpus()?;
     let mut layout = Layout::new(pool.len())?;
@@ -345,12 +355,12 @@ pub(crate) fn run(
             tx.send(layout)
                 .map_err(|_| anyhow::anyhow!("control startup cancelled"))?;
             let mut jobs = ready.recv()?.into_iter();
-            let first = jobs.next().context("missing LAN job")?;
+            let first = jobs.next().context("missing first worker")?;
             thread::scope(|scope| -> Result<()> {
                 let mut peers = Vec::new();
                 for job in jobs {
                     let name = if layout.queues == 1 {
-                        "rr-dpdk-wan".into()
+                        "rr-dpdk-peer".into()
                     } else {
                         format!("rr-dpdk-{}", job.owner)
                     };
@@ -379,12 +389,15 @@ pub(crate) fn run(
     let stop = std::sync::Arc::new(AtomicBool::new(false));
     let control = (|| -> Result<()> {
         let r = &cfg.routing;
-        if service {
-            crate::fast::protect(r)?;
+        let guards = if service {
+            let guards = crate::fast::kernel_guard(r)?;
             crate::notify_guard()?;
-        }
+            guards
+        } else {
+            crate::fast::Guards::new()
+        };
         eprintln!("DPDK ports ready backend={backend:?}");
-        let mut rt = Runtime::start(r, cfg.delay(), None)?;
+        let mut rt = Runtime::start(r, cfg.delay(), guards)?;
         let indices = [r.index(&names[0])?, r.index(&names[1])?];
         ensure!(!rt.fast.retry_links, "host links not ready");
         let mut senders = Vec::new();
@@ -400,7 +413,7 @@ pub(crate) fn run(
         for (owner, &cpu) in cpus.iter().take(layout.workers).enumerate() {
             let (send, updates) = mpsc::sync_channel(4);
             senders.push(send);
-            let engine = forward::Engine::open(&rt.fast, r.wan_out().id, indices, locks.clone())?;
+            let engine = forward::Engine::open(&rt.fast, pair, indices, locks.clone())?;
             let (queue, sides) = layout.assignment(owner);
             jobs.push(io::Job {
                 started: started.clone(),

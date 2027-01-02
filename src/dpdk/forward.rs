@@ -69,7 +69,7 @@ pub(super) struct Engine {
 impl Engine {
     pub(super) fn open(
         fast: &Fast,
-        wan: u32,
+        ids: [u32; 2],
         ifindices: [u32; 2],
         locks: Option<Locks>,
     ) -> Result<Self> {
@@ -90,7 +90,7 @@ impl Engine {
                 tables: Map::open(o, c"rr_tables")?,
                 cfg: Config::default(),
                 devices: Default::default(),
-                ids: [0, wan],
+                ids,
                 ifindices,
                 rev: 0,
                 cfg_udp_stream: Map::<u32, u32>::open(o, c"rr_udp")?
@@ -111,7 +111,8 @@ impl Engine {
                 && c.nacl <= c.end
                 && c.end <= 512
                 && c.table_count <= 16
-                && c.wan == self.ids[1]
+                && self.ids[0] != self.ids[1]
+                && self.ids.iter().all(|id| *id <= 62)
         );
         for i in 0..2 {
             self.devices[i] = self
@@ -275,7 +276,7 @@ impl Engine {
         p.cfg = self.cfg;
         p.key.zone = p.input as u16;
         let t = p.key;
-        if p.input == p.cfg.wan && packet::lease_reply(&p, frame) {
+        if packet::lease_reply(&p, frame) {
             p.host_input = 1;
             let acl = self.matches(&p, ethernet, true)?;
             return Ok(
@@ -415,15 +416,19 @@ impl Engine {
             } else {
                 p.path
             };
-            if path.id == self.ids[other] {
+            if path.id == self.ids[other] && matches!(path.kind, 1 | 3) {
                 nh = path.via
-            } else if !reply && self.ids[other] == p.cfg.wan {
+            } else if !reply {
                 let k = Lpm {
                     bits: 32,
                     domain: self.cfg.bank * 1048576 + u32::from(t.af),
                     ip: [0; 4],
                 };
-                if let Some(d) = self.routes.get(k)?.filter(|d| d.id == p.cfg.wan) {
+                if let Some(d) = self
+                    .routes
+                    .get(k)?
+                    .filter(|d| d.id == self.ids[other] && d.kind == 3)
+                {
                     nh = d.via
                 }
             }

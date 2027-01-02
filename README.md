@@ -15,8 +15,8 @@ Both forwarding modes use `rrdp.service`. The installation template selects kern
 
 The release packages target Linux 6.12 or later on ARM64 and x86-64-v3. Installation leaves the service disabled on a fresh system.
 
-1. Set LAN, WAN and outputs in [`/etc/rrdp/config.toml`](rrdp.toml). DPDK also needs [`ports.toml`](examples/ports.toml) in the same directory.
-2. Choose an access policy. **The stock template allows new connections from both sides.** The [one-way firewall](examples/one-way.toml) limits new inbound connections from the WAN.
+1. Set managed interfaces, named outputs and routing rules in [`/etc/rrdp/config.toml`](rrdp.toml). DPDK also needs [`ports.toml`](examples/ports.toml) in the same directory.
+2. Choose an access policy. **The stock template allows new connections on all managed ports.** The [one-way firewall](examples/one-way.toml) limits new connections on the example external interface. Firewall rules require `action` and routing rules require `output`.
 3. Run `rrdp check /etc/rrdp/config.toml`. This checks the main configuration. The [deployment guide](doc/operations.md) covers port ownership, GeoIP data, network startup and service activation.
 
 The [complete example](examples/rrdp-full.toml) shows every main configuration field. The optional IPv4 and IPv6 relays run as [independent services](doc/operations.md#relays).

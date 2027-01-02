@@ -1,5 +1,5 @@
 [Unit]
-Description=rrdp policy routing and WAN protection
+Description=rrdp policy routing and interface protection
 Wants=network-pre.target
 Before=network-pre.target
 RequiresMountsFor=/sys/fs/bpf

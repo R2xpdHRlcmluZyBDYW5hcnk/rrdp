@@ -7,6 +7,9 @@ sed -i -e 's/^forwarding = .*/forwarding = "kernel"/' \
     -e '/^\[routing\]$/a rules = []' \
     -e 's/^interval_ms = .*/interval_ms = 1500/' /run/test.toml
 sed 's/eth0/eth2/g' examples/one-way.toml >> /run/test.toml
+# Protect the other interface independently while the delayed one is absent.
+sed -i '/^\[routing.firewall\]/,$ { /^rules = \[$/a\    {interface="eth1",host_input=true,early=true,protocol="icmp",action="allow"},
+}' /run/test.toml
 ip link set eth2 down
 ip link set eth2 name delayed
 trap 'tail -20 /run/log' EXIT
@@ -29,6 +32,7 @@ def ping():
                            "10.2.0.1"], stdout=subprocess.DEVNULL).returncode
 
 pins = [Path("/sys/fs/bpf/rrdp-65746832-" + suffix) for suffix in ("in", "out")]
+other = [Path("/sys/fs/bpf/rrdp-65746831-" + suffix) for suffix in ("in", "out")]
 with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify, open("/run/log", "wb") as log:
     os.environ["NOTIFY_SOCKET"] = "/run/notify"
     notify.bind(os.environ["NOTIFY_SOCKET"])
@@ -46,6 +50,8 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify, open("/run/log"
     try:
         assert notify.recv(1024).startswith(b"EXTEND_TIMEOUT_USEC=")
         assert not any(p.exists() for p in pins)
+        assert all(p.exists() for p in other)
+        cmd("ip", "netns", "exec", "ns1", "ping", "-c1", "-W1", "10.1.0.1")
         cmd("ip", "link", "set", "delayed", "name", "eth2")
         ready()
         cmd("ip", "link", "set", "eth2", "up")
@@ -70,8 +76,10 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify, open("/run/log"
         stop(proc)
         assert ping() == 1
         cmd(sys.argv[1], "unguard", "eth2")
+        assert all(p.exists() for p in other)
+        cmd(sys.argv[1], "unguard", "eth1")
         assert ping() == 0
-        print("PASS delayed WAN, pre-routing guard, restart, replacement and unguard")
+        print("PASS independent guards, delayed device, restart, replacement and unguard")
     finally:
         if proc.poll() is None:
             stop(proc)

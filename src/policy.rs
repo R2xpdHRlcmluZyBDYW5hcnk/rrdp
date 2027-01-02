@@ -155,7 +155,8 @@ pub fn select(online: &Set, allowed: &Set, requested: &str) -> Result<Set> {
 }
 impl Config {
     pub fn parse(s: &str) -> Result<Self> {
-        let cfg: Self = toml::from_str(s)?;
+        let mut cfg: Self = toml::from_str(s)?;
+        cfg.routing.managed_interfaces.sort_unstable();
         let (m, i, f) = (&cfg.monitor, &cfg.irq, &cfg.flow);
         cfg.routing.validate()?;
         ensure!(

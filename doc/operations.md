@@ -16,7 +16,7 @@ On SELinux hosts the installer derives labels from the physical RX queues presen
 
 ## Choose a packet path
 
-The packaged [main template](../rrdp.toml) selects kernel forwarding with adaptive RPS and allows new connections on both sides. Before exposing a WAN, review the [firewall example](../examples/one-way.toml). Edit interface names in the main file and in each rule. If GeoIP rules are present, populate the cache while DNS and Internet access work.
+The packaged [main template](../rrdp.toml) selects kernel forwarding with adaptive RPS and allows new connections on all managed interfaces. Before exposing a WAN, review the [firewall example](../examples/one-way.toml). Edit interface names in the main file and in each rule. If GeoIP rules are present, populate the cache while DNS and Internet access work.
 
 ```sh
 rrdp check /etc/rrdp/config.toml
@@ -28,7 +28,7 @@ rrdp plan /etc/rrdp/config.toml
 
 With `forwarding = "kernel"` Linux keeps the physical interfaces. TCX programs handle routing. XDP or RPS can spread receive processing. Older files without a `forwarding` key select this mode.
 
-With `forwarding = "dpdk"` the physical ports carry frames and Linux sees two TAP devices named after the logical LAN and WAN. Ordinary eligible unicast traffic crosses the two DPDK ports directly. Host traffic, virtual exits, fragments, control protocols and unresolved neighbors use TAP and TCX with shared policy and connection state. AF_XDP is unused. Each RX or TX queue has a single owner.
+With `forwarding = "dpdk"` the physical ports carry frames and Linux sees two TAP devices named by `tap` in `ports.toml`. Ordinary eligible unicast traffic crosses the two DPDK ports directly. Host traffic, virtual exits, fragments, control protocols and unresolved neighbors use TAP and TCX with shared policy and connection state. AF_XDP is unused. Each RX or TX queue has a single owner.
 
 DPDK requests one RX/TX queue pair per effective logical CPU in `monitor.cpus` on each port, up to the TAP limit of 64. With multiple queues, each worker owns the same queue index on both physical ports and both TAPs. Workers bind in ascending CPU order. CPU IDs must be below 1024. With one queue pair, one worker handles both directions or two workers split the directions if multiple CPUs are available. Workers inherit service priority. Sustained polling competes with other tasks on the same cores.
 
@@ -40,26 +40,30 @@ With wake sources available, each worker checks after every 32 empty rounds. Mul
 
 ## Preparing DPDK ports
 
-Both [AF_PACKET](../examples/ports.toml) and [PCI](../examples/ports-pci.toml) examples use LAN first and WAN second. Copy one to `/etc/rrdp/ports.toml` and replace the example values. Changing port ownership can disconnect SSH. Keep a recovery path and save interface names, MAC addresses, network profiles, routes, offload settings and existing filters before switching.
+Both [AF_PACKET](../examples/ports.toml) and [PCI](../examples/ports-pci.toml) examples pair each physical device with a TAP by array position. Copy one to `/etc/rrdp/ports.toml` and replace the example values. Changing port ownership can disconnect SSH. Keep a recovery path and save interface names, MAC addresses, network profiles, routes, offload settings and existing filters before switching.
 
 When a physical port is absent, the service rechecks both devices every two seconds and extends its systemd startup deadline. There is no retry limit. A missing port can delay network startup indefinitely. A wrong device, conflicting name, occupied port or invalid configuration still fails validation.
 
-* **AF_PACKET** keeps r8169. With `prepare_pci` the service checks device identity before renaming the two inactive, addressless devices. It installs ingress isolation before bringing the ports up. Previously prepared ports can be reused. Without this field the environment supplies the prepared ports. Each physical port needs MTU 1500, no master, no IP addresses, GRO off, automatic IPv6 address generation disabled and all multicast enabled. WAN also uses promiscuous mode. The sole clsact ingress filter is `matchall skip_hw action drop` to prevent duplicate delivery to Linux.
+* **AF_PACKET** keeps r8169. With `prepare_pci` the service checks device identity before renaming the two inactive, addressless devices. It installs ingress isolation before bringing the ports up. Previously prepared ports can be reused. Without this field the environment supplies the prepared ports. Each physical port needs MTU 1500, no master, no IP addresses, GRO off, automatic IPv6 address generation disabled and all multicast enabled. The second physical device also uses promiscuous mode. The sole clsact ingress filter is `matchall skip_hw action drop` to prevent duplicate delivery to Linux.
 * **PCI** expects two RTL8125 devices already bound to `uio_pci_generic`, coherent DMA, physical address mode and huge pages mounted at `/dev/hugepages`. EAL requests 64 or 128 MiB. UIO has no DMA isolation. This path is experimental on ARM64. rrdp neither rebinds PCI devices nor requires DKMS.
 
-For AF_PACKET boot preparation, make `tun`, `sch_ingress`, `cls_matchall` and `act_gact` available before startup. NetworkManager should ignore the physical ports and autoconnect the logical LAN and WAN using TAP profiles matched by name and driver `tun`. Set `tun.mode=tap`, `tun.pi=yes`, `tun.multi-queue=yes`, `tun.vnet-hdr=no` and `keep-configuration=no` for the matching devices. Disable autoconnection on superseded Ethernet profiles. Preserve the LAN addresses, WAN DHCP client ID, IPv6 settings and route metrics. DHCP renewal and router advertisements remain the network manager’s responsibility.
+For AF_PACKET boot preparation, make `tun`, `sch_ingress`, `cls_matchall` and `act_gact` available before startup. NetworkManager should ignore the physical ports and autoconnect the two logical devices using TAP profiles matched by name and driver `tun`. Set `tun.mode=tap`, `tun.pi=yes`, `tun.multi-queue=yes`, `tun.vnet-hdr=no` and `keep-configuration=no` for the matching devices. Disable autoconnection on superseded Ethernet profiles. Preserve the LAN addresses, WAN DHCP client ID, IPv6 settings and route metrics. DHCP renewal and router advertisements remain the network manager’s responsibility.
 
 ## Starting the service
 
-`rrdp.service` runs `rrdp serve /etc/rrdp/config.toml` before `network-pre.target`. Stop conflicting routing services or irqbalance before activation. When early rules exist, the main process installs WAN protection before notifying systemd. Readiness for network configuration can precede forwarding readiness. Use `systemctl enable rrdp.service` for the next boot or `systemctl start rrdp.service` on an already prepared system. Check `journalctl -u rrdp.service -b`, addresses, DHCP leases, default routes, DNS and both IP families. DPDK reports `DPDK ports ready` and later `READY DPDK`.
+`rrdp.service` runs `rrdp serve /etc/rrdp/config.toml` before `network-pre.target`. Stop conflicting routing services or irqbalance before activation. When early rules exist, the main process protects all interfaces named in early rules before notifying systemd. Readiness for network configuration can precede forwarding readiness. Use `systemctl enable rrdp.service` for the next boot or `systemctl start rrdp.service` on an already prepared system. Check `journalctl -u rrdp.service -b`, addresses, DHCP leases, default routes, DNS and both IP families. DPDK reports `DPDK ports ready` and later `READY DPDK`.
 
-In kernel mode, the same service waits for the WAN interface when early firewall rules are configured. It pins both TCX links before reporting readiness. The pins survive a process exit. Replacing the WAN triggers a new attachment once the interface is detected. Keep the WAN down until it is protected. For stable per-flow CPU placement, use `flow.mode = "rps"` with `rps_adaptive = false`. Adaptive mode requires unchanged receive counters and interface indices across the sampling interval before considering a CPU set change. Traffic arriving between samples and the actual write can still be reordered.
+Each interface with early rules gets its own pinned TCX ingress and egress links. The service installs available guards while waiting for missing devices. A guard survives process exit. Keep a replacement device down until the service detects it and installs both links. For stable per-flow CPU placement, use `flow.mode = "rps"` with `rps_adaptive = false`. Adaptive mode requires unchanged receive counters and interface indices across the sampling interval before considering a CPU set change. Traffic arriving between samples and the actual write can still be reordered.
 
 TCX caches up to 32 source and 32 destination lookups per CPU for the main routing table. A hit requires the same address family, full address and published snapshot revision. Publishing a snapshot invalidates older hits. Policy routes and GeoIP have separate lookups. Connection tracking keeps its existing lifetime rules.
 
 <a id="changes"></a>
 
 ## Applying changes
+
+**Upgrading to 0.3.12 requires a configuration change and a service restart.** Back up the working files before upgrading. Remove `routing.lan` and `routing.wan`. Put the existing device names in `routing.managed_interfaces` to retain queue management and reserve their port IDs. Keep named outputs and routing rules. In firewall rules replace `output` with `action`. Keep each early rule on the intended interface. The old fields are rejected.
+
+For DPDK add `tap` to `ports.toml` in the order of the physical devices. For delegated relays set `routing.relay_io.ports` in downstream, upstream order. Run the new binary's `rrdp check /etc/rrdp/config.toml` before starting the new service. Check the DPDK mapping separately. A running older binary cannot load the new schema with `reload`.
 
 | Command | Effect |
 | --- | --- |
@@ -68,9 +72,9 @@ TCX caches up to 32 source and 32 destination lookups per CPU for the main routi
 
 Reload supports `routing.rules`, `routing.default_output`, ordinary rules in an existing firewall, `monitor.log_level` and `monitor.report_samples`. The firewall default can change if there are no early rules. Rules can be reordered and process names added or removed. A newly registered name covers sockets created after registration. Reordering keeps existing socket records for names that remain registered. New GeoIP groups must exist in the local database. Changed routing rules affect new connections. An access rule can still deny traffic, including management traffic. Rejection leaves the edited file on disk.
 
-Reordering IRQ or flow interface lists and rewriting the same explicit CPU set are equivalent. If reload reports changes to static settings, compare the named fields with the configuration at startup or the last successful reload.
+Reordering `routing.managed_interfaces`, IRQ or flow interface lists and rewriting the same explicit CPU set are equivalent. If reload reports changes to static settings, compare the named fields with the configuration at startup or the last successful reload.
 
-Other changes require a restart. This includes forwarding mode, device identities, port settings, early protection, strict checking, CPU settings, connection limits and relay sockets. A restart can recreate TAPs and invalidate connections. Services using systemd `RestrictNetworkInterfaces=` can retain the old interface index. Restart affected gateways after the replacement LAN becomes available. Verify `systemctl status rrdp.service` and the journal after reconnecting. A successful preflight cannot guarantee that devices will be available. Switching back to kernel mode requires restoring physical names, filters and network profiles first. `rrdp restore` restores recorded CPU settings only. Avoid removing pinned protection with `rrdp unguard IFACE` until alternate WAN protection is in place.
+Other changes require a restart. This includes forwarding mode, device identities, port settings, early protection, strict checking, CPU settings, connection limits and relay sockets. A restart can recreate TAPs and invalidate connections. Services using systemd `RestrictNetworkInterfaces=` can retain the old interface index. Restart affected gateways after the replacement interface becomes available. Verify `systemctl status rrdp.service` and the journal after reconnecting. A successful preflight cannot guarantee that devices will be available. Switching back to kernel mode requires restoring physical names, filters and network profiles first. `rrdp restore` restores recorded CPU settings only. Avoid removing pinned protection with `rrdp unguard IFACE` until alternate protection is in place.
 
 ## Relays
 

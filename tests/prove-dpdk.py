@@ -266,11 +266,11 @@ prove("no newly raised raw port before ingress isolation", order,
       And(raised, Not(And(renamed, addressed, filtered, checked))))
 
 # First matching host firewall verdict, with the configured default on miss.
-wan, offer, matched, allowed, fallback = Bools("wan offer matched allowed fallback")
-take = And(wan, offer)
+offer, matched, allowed, fallback = Bools("offer matched allowed fallback")
+take = offer
 permit = If(matched, allowed, fallback)
 to_host = And(take, permit)
 prove("unicast offer cannot override explicit host deny", [matched, Not(allowed)], to_host)
 prove("lease handling never delivers another client's offer", [Not(offer)], to_host)
-prove("permitted offer reaches the host before address assignment", [wan, offer, matched, allowed],
+prove("permitted offer reaches the host before address assignment", [offer, matched, allowed],
       Not(to_host))

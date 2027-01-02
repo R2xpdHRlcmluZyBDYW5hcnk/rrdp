@@ -789,6 +789,28 @@ unsafe extern "C" fn rewrite(s: *mut Skb, p: *const Packet) -> i32 {
     }
     0
 }
+// Both local redirection and transit can select a different route by rule.
+// Never borrow another interface's gateway. Replies have their own lookup.
+#[inline(always)]
+unsafe fn forward_gateway(p: &Packet, id: u32) -> Addr {
+    if p.path.id == id && matches!(p.path.kind, 1 | 3) {
+        return p.path.via;
+    }
+    let mut k = Lpm {
+        bits: 32,
+        domain: p.cfg.bank * 1048576 + p.key.af as u32,
+        ip: p.key.dst,
+    };
+    for x in &mut k.ip {
+        ptr::write_volatile(x, 0)
+    }
+    if let Some(rt) = rr_routes.get(&k).as_ref() {
+        if rt.id == id && rt.kind == 3 {
+            return rt.via;
+        }
+    }
+    [0; 4]
+}
 #[inline(always)]
 unsafe fn send_port(s: *mut Skb, p: &Packet, out: &Port, nh: Addr) -> i32 {
     if out.l3 != 0 {
@@ -902,6 +924,9 @@ pub unsafe extern "C" fn rr_local(s: *mut Skb) -> i32 {
         return DROP;
     };
     let mut nh = if p.key.af == 4 { v4(out.gw4) } else { out.gw6 };
+    if out.l3 == 0 && same(nh, [0; 4]) {
+        nh = forward_gateway(p, id);
+    }
     if same(nh, [0; 4]) {
         nh = p.key.dst
     }
@@ -951,7 +976,7 @@ unsafe fn seed6(a: Addr, b: Addr, len: u32) -> u32 {
 #[inline(never)]
 unsafe extern "C" fn answer_arp(s: *mut Skb, p: *mut Packet) -> i32 {
     let Some(p) = p.as_mut() else { return NEXT };
-    if p.l2 != 14 || p.cfg.relay == 0 {
+    if p.l2 != 14 || p.cfg.relay_down == 0 {
         return NEXT;
     }
     let Some(mut a) = bytes::<42>(s, 0) else {
@@ -978,8 +1003,9 @@ unsafe extern "C" fn answer_arp(s: *mut Skb, p: *mut Packet) -> i32 {
     if route.kind != 1 || route.id == p.input {
         return NEXT;
     }
-    if p.input == 0 && route.id != p.cfg.wan
-        || p.input != 0 && lookup(p, target, 1024 + p.input).is_null()
+    let downstream = p.input + 1 == p.cfg.relay_down;
+    if downstream && route.id + 1 != p.cfg.relay_up
+        || !downstream && lookup(p, target, 1024 + p.input).is_null()
     {
         return NEXT;
     }
@@ -1004,7 +1030,7 @@ unsafe extern "C" fn answer_arp(s: *mut Skb, p: *mut Packet) -> i32 {
 #[inline(never)]
 unsafe extern "C" fn answer_ns(s: *mut Skb, p: *const Packet) -> i32 {
     let Some(p) = p.as_ref() else { return NEXT };
-    if p.cfg.relay == 0
+    if p.cfg.relay_down == 0
         || p.l2 != 14
         || p.ttl != 255
         || p.l4 != 54
@@ -1349,8 +1375,7 @@ unsafe extern "C" fn untracked(s: *mut Skb, p: *mut Packet) -> i32 {
 // Keep it subject to the normal host firewall, never forward it as transit.
 #[inline(always)]
 unsafe fn lease_reply(s: *mut Skb, p: &Packet) -> bool {
-    if p.input != p.cfg.wan
-        || p.key.af != 4
+    if p.key.af != 4
         || p.key.proto != 17
         || p.key.sport != 67
         || p.key.dport != 68
@@ -1518,22 +1543,8 @@ pub unsafe extern "C" fn rr_forward(s: *mut Skb) -> i32 {
                     nh = rt.via
                 }
             }
-        } else if p.path.id == id {
-            nh = p.path.via
-        } else if id == p.cfg.wan {
-            let mut k = Lpm {
-                bits: 32,
-                domain: p.cfg.bank * 1048576 + p.key.af as u32,
-                ip: p.key.dst,
-            };
-            for x in &mut k.ip {
-                ptr::write_volatile(x, 0)
-            }
-            if let Some(rt) = rr_routes.get(&k).as_ref() {
-                if rt.id == id {
-                    nh = rt.via
-                }
-            }
+        } else {
+            nh = forward_gateway(p, id);
         }
         if same(nh, [0; 4]) {
             nh = dst

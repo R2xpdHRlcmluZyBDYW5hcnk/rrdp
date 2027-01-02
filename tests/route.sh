@@ -70,7 +70,7 @@ if [[ -n "${TEST_DB:-}" ]];then
 fi
 printf '\n[[routing.rules]]\nprocess="rr-test-comm"\noutput="direct"\n' >>/run/test.toml
 sed -i 's/^udp_seconds = .*/udp_seconds = 2/;s/^udp_stream_after_seconds = .*/udp_stream_after_seconds = 1/' /run/test.toml
-sed -e 's/eth0/eth2/g' -e '/^rules = \[$/a\    {destination="*:7072",protocol="udp",output="drop"},' examples/one-way.toml >>/run/test.toml
+sed -e 's/eth0/eth2/g' -e '/^rules = \[$/a\    {destination="*:7072",protocol="udp",action="drop"},' examples/one-way.toml >>/run/test.toml
 if [[ -n "${RELAY4:-}" ]];then sed -i '/^\[routing.relay_io\]/,$s/^enabled = false/enabled = true/' /run/test.toml;fi
 sed -i 's/^adjust_mss = .*/adjust_mss = { eth2 = { ipv4 = 1200, ipv6 = 1440 } }/;s/^cache_seconds = .*/cache_seconds = 8/' /run/test.toml
 sysctl -w net.ipv4.ip_forward=0 net.ipv6.conf.all.forwarding=0
@@ -94,7 +94,7 @@ for i in {1..200}; do
     sleep .05
 done
 grep READY /run/log
-grep -q 'WAN guard attached' /run/log
+grep -q 'Interface guard attached' /run/log
 test "$(sysctl -n net.ipv4.ip_forward)" = 0
 test "$(sysctl -n net.ipv6.conf.all.forwarding)" = 0
 source tests/pmtu.sh

@@ -171,7 +171,13 @@ impl Fast {
             links.push(unsafe { OwnedFd::from_raw_fd(fd) });
             Ok(())
         };
-        let wan = r.wan_out().id;
+        // Relay directions only affect proxy handling. Zero disables the broker.
+        let [down, up] = if let Some(pair) = r.relay_io.active_ports()? {
+            let ids = r.port_ids()?;
+            [ids[&pair[0]] + 1, ids[&pair[1]] + 1]
+        } else {
+            [0, 0]
+        };
         let transitions = Map::open(&obj, c"rr_tcp")?;
         for k in 0..384 {
             transitions.put(
@@ -210,7 +216,7 @@ impl Fast {
         }
         let config = [
             0,
-            wan,
+            up,
             0,
             0,
             0,
@@ -228,7 +234,7 @@ impl Fast {
             fw.icmp_seconds,
             fw.icmpv6_seconds,
             u32::from(r.firewall.as_ref().is_some_and(|f| f.strict)),
-            u32::from(r.relay_io.enabled),
+            down,
             u32::from(r.local_output),
             0,
             u32::from(m.enabled),
@@ -270,8 +276,8 @@ impl Fast {
         this.refresh(r, s, geo)?;
 
         if guard {
-            let dev = s.ports[&wan][0];
-            Map::open(&this.obj, c"rr_in")?.put([dev], [wan])?;
+            let dev = s.ports[&0][0];
+            Map::open(&this.obj, c"rr_in")?.put([dev], [0])?;
             link(tc, dev as i32, b::BPF_TCX_INGRESS)?;
             link(local, dev as i32, b::BPF_TCX_EGRESS)?;
         }
@@ -320,13 +326,13 @@ impl Fast {
         let mut count = 0;
         for rule in r.all_rules() {
             let action = if (count as usize) < r.acl().len() {
-                if rule.output == "allow" {
+                if rule.action.as_deref() == Some("allow") {
                     1
                 } else {
                     2
                 }
             } else {
-                match rule.output.as_str() {
+                match rule.output.as_deref().context("missing route output")? {
                     "block" => 63,
                     "direct" => 64,
                     name => r.outputs[name].id,
@@ -491,9 +497,7 @@ impl Fast {
     }
 
     pub fn refresh(&mut self, r: &Routing, s: &Snapshot, geo: &Database) -> Result<()> {
-        for (name, id) in
-            std::iter::once((&r.lan, 0)).chain(r.outputs.values().map(|o| (&o.interface, o.id)))
-        {
+        for (name, id) in r.port_ids()? {
             match s.ports.get(&id) {
                 None => info!("TCX waiting for {name} port={id}"),
                 Some(port) if port[8] & 16 != 0 => info!("TCX down {name} port={id}"),
@@ -583,7 +587,7 @@ impl Fast {
 
 // Pins live independently of the routing daemon and its GeoIP/TUN dependencies.
 fn pins(iface: &str) -> Result<[String; 2]> {
-    ensure!(crate::route::iface(iface), "invalid WAN name");
+    ensure!(crate::route::iface(iface), "invalid guard interface");
     use std::fmt::Write;
     let mut base = String::from("/sys/fs/bpf/rrdp-");
     for byte in iface.bytes() {
@@ -609,72 +613,60 @@ pub fn guard(iface: &str, r: &Routing) -> Result<()> {
     install_guard(iface, r, false)
 }
 
-fn early_required(r: &Routing) -> bool {
-    r.enabled
-        && r.firewall
-            .as_ref()
-            .is_some_and(|f| f.rules.iter().any(|a| a.early))
-}
+// Each interface has its own pinned links and host session map.
+pub type Guards = BTreeMap<String, u32>;
 
-// A physical WAN can be named by udev after the service starts. Only
-// absence is transient. A failed verifier, attach or pin must never signal READY.
-pub fn kernel_guard(r: &Routing) -> Result<Option<u32>> {
-    if !early_required(r) {
-        return Ok(None);
+pub fn kernel_guard(r: &Routing) -> Result<Guards> {
+    let mut guards = Guards::new();
+    if r.enabled {
+        for rule in r.acl().iter().filter(|a| a.early) {
+            let name = rule.interface.as_ref().context("missing guard interface")?;
+            guards.insert(name.clone(), 0);
+        }
     }
-    let path = std::path::Path::new("/sys/class/net").join(&r.wan);
     let mut next = std::time::Instant::now();
-    while !path.try_exists()? {
+    while !guards.is_empty() {
+        reconcile_guard(r, &mut guards)?;
+        let Some((name, _)) = guards.iter().find(|(_, index)| **index == 0) else {
+            break;
+        };
         if std::time::Instant::now() >= next {
-            info!("Waiting for WAN {} before network configuration", r.wan);
+            info!("Waiting for {name} before network configuration");
             crate::notify_service(
-                b"EXTEND_TIMEOUT_USEC=30000000\nSTATUS=Waiting for WAN firewall interface",
+                b"EXTEND_TIMEOUT_USEC=30000000\nSTATUS=Waiting for firewall interface",
             )?;
             next = std::time::Instant::now() + std::time::Duration::from_secs(10);
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    protect(r)
+    Ok(guards)
 }
 
-// Do not restart the LAN routing service while a hot-unplugged WAN is absent.
-// Refresh its pinned links before publishing the replacement device.
-pub fn reconcile_guard(r: &Routing, guard: &mut Option<u32>) -> Result<()> {
-    if let Some(index) = *guard {
-        // A sysfs directory may still exist while reads of ifindex
-        // already fail with EINVAL during unregister. Query by name once.
-        let name = std::ffi::CString::new(r.wan.as_str())?;
+// Protect available devices immediately, including while another one is absent.
+pub fn reconcile_guard(r: &Routing, guards: &mut Guards) -> Result<()> {
+    for (iface, index) in guards {
+        let name = std::ffi::CString::new(iface.as_str())?;
         let current = unsafe { libc::if_nametoindex(name.as_ptr()) };
         if current == 0 {
             let err = std::io::Error::last_os_error();
             if !matches!(err.raw_os_error(), Some(libc::ENODEV | libc::ENXIO)) {
-                return Err(err).context("query managed WAN");
+                return Err(err).context("query protected interface");
             }
-            *guard = Some(0);
-        } else if current != index {
-            *guard = protect(r)?;
+            *index = 0;
+        } else if current != *index {
+            install_guard(iface, r, true)?;
+            ensure!(
+                r.index(iface)? == current,
+                "interface changed during guard attachment"
+            );
+            *index = current;
         }
     }
     Ok(())
 }
 
-// Attach both new links before replacing any pins from a previous process.
-// A crash leaves the ingress path protected by an old or a new reference.
-pub fn protect(r: &Routing) -> Result<Option<u32>> {
-    if !early_required(r) {
-        return Ok(None);
-    }
-    let index = r.index(&r.wan)?;
-    install_guard(&r.wan, r, true)?;
-    ensure!(
-        r.index(&r.wan)? == index,
-        "WAN changed during guard attachment"
-    );
-    Ok(Some(index))
-}
-
 fn install_guard(iface: &str, r: &Routing, replace: bool) -> Result<()> {
-    ensure!(r.enabled && r.wan == iface, "guard must match managed WAN");
+    ensure!(r.enabled, "guard requires routing");
     let paths = pins(iface)?;
     for path in &paths {
         ensure!(
@@ -689,21 +681,21 @@ fn install_guard(iface: &str, r: &Routing, replace: bool) -> Result<()> {
         .firewall
         .as_mut()
         .context("an explicit firewall is required for the early guard")?;
-    ensure!(
-        firewall.rules.iter().any(|a| a.early),
-        "no early rules configured"
-    );
-    firewall.rules.retain(|a| a.early);
+    firewall
+        .rules
+        .retain(|a| a.early && a.interface.as_deref() == Some(iface));
+    ensure!(!firewall.rules.is_empty(), "no early rules for {iface}");
     let mut s = Snapshot::default();
     let mut link = [0; 18];
     link[0] = r.index(iface)?;
     link[1] = match fs::read_to_string(format!("/sys/class/net/{iface}/type"))?.trim() {
         "1" => 0,
         "65534" => 1,
-        _ => anyhow::bail!("unsupported WAN link type"),
+        _ => anyhow::bail!("unsupported guard link type"),
     };
-    s.devices.insert(iface.to_string(), r.wan_out().id);
-    s.ports.insert(r.wan_out().id, link);
+    // Boot objects have a private, single-port snapshot.
+    s.devices.insert(iface.to_string(), 0);
+    s.ports.insert(0, link);
     let boot = Fast::attach(&early, &s, &Database::default(), true)?;
     ensure!(boot._links.len() == 2, "expected guard links");
     for (pos, (fd, path)) in boot._links.iter().zip(paths.iter()).enumerate() {
@@ -725,11 +717,11 @@ fn install_guard(iface: &str, r: &Routing, replace: bool) -> Result<()> {
         if replace {
             if let Err(e) = fs::rename(&target, path) {
                 let _ = fs::remove_file(&target);
-                return Err(e).context("publish WAN guard");
+                return Err(e).context("publish interface guard");
             }
         }
     }
-    info!("WAN guard attached on {iface}");
+    info!("Interface guard attached on {iface}");
     Ok(())
 }
 

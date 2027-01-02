@@ -1,5 +1,5 @@
 # Reference configuration for two Ethernet ports and one optional tunnel.
-# eth1 is LAN. eth0 is WAN. tun0 carries selected traffic when available.
+# Rules select the path for each new flow. tun0 carries selected traffic.
 # Replace interface names, addresses and the sample policy before deployment.
 # This example uses GeoIP and a default-deny firewall. It is not the installer template.
 forwarding = "dpdk"
@@ -40,8 +40,8 @@ key = "five_tuple"
 
 [routing]
 enabled = true
-lan = "eth1"
-wan = "eth0"
+# Optional set of persistent interfaces, in any order. Also scopes kernel qdisc.
+managed_interfaces = ["eth0", "eth1"]
 local_output = true
 auto_interfaces = true
 import_policy = true
@@ -95,14 +95,14 @@ masquerade6 = false
 default = "drop"
 strict = true
 rules = [
-    {interface="eth1", output="allow"},
-    {interface="eth0", host_input=true, early=true, protocol="udp", source="0.0.0.0/0:67", destination="*:67-68", output="allow"},
-    {interface="eth0", host_input=true, early=true, protocol="udp", source="[::/0]:547", destination="*:546-547", output="allow"},
-    {interface="eth0", host_input=true, early=true, protocol="icmpv6", icmp_type=130, hop_limit=1, output="allow"},
-    {interface="eth0", host_input=true, early=true, protocol="icmpv6", icmp_type=133, hop_limit=255, output="allow"},
-    {interface="eth0", host_input=true, early=true, protocol="icmpv6", icmp_type=134, source="fe80::/10", hop_limit=255, output="allow"},
-    {interface="eth0", host_input=true, early=true, protocol="icmpv6", icmp_type=135, hop_limit=255, output="allow"},
-    {interface="eth0", host_input=true, early=true, protocol="icmpv6", icmp_type=136, hop_limit=255, output="allow"},
+    {interface="eth1", action="allow"},
+    {interface="eth0", host_input=true, early=true, protocol="udp", source="0.0.0.0/0:67", destination="*:67-68", action="allow"},
+    {interface="eth0", host_input=true, early=true, protocol="udp", source="[::/0]:547", destination="*:546-547", action="allow"},
+    {interface="eth0", host_input=true, early=true, protocol="icmpv6", icmp_type=130, hop_limit=1, action="allow"},
+    {interface="eth0", host_input=true, early=true, protocol="icmpv6", icmp_type=133, hop_limit=255, action="allow"},
+    {interface="eth0", host_input=true, early=true, protocol="icmpv6", icmp_type=134, source="fe80::/10", hop_limit=255, action="allow"},
+    {interface="eth0", host_input=true, early=true, protocol="icmpv6", icmp_type=135, hop_limit=255, action="allow"},
+    {interface="eth0", host_input=true, early=true, protocol="icmpv6", icmp_type=136, hop_limit=255, action="allow"},
 ]
 
 [routing.pmtu]
@@ -137,6 +137,8 @@ nat_attempts = 16
 
 # The listener can start with neither relay connected.
 [routing.relay_io]
+# Only used by the relay broker. Downstream first, upstream second.
+ports = ["eth1", "eth0"]
 probe_timeout_ms = 250
 enabled = true
 socket = "rrdp.control"

@@ -1,5 +1,6 @@
-# AF_PACKET with two r8169 interfaces. Array order is LAN, then WAN.
+# AF_PACKET with two r8169 interfaces. Match each array position to the corresponding TAP.
 # Replace both MAC addresses and both PCI addresses before use.
+tap = ["eth1", "eth0"]
 backend = "af_packet"
 wire = ["rrlan", "rrwan"]
 mac = ["02:00:00:00:01:01", "02:00:00:00:02:01"]

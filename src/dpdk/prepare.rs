@@ -54,7 +54,7 @@ pub(super) fn wait(mut inspect: impl FnMut(usize) -> Result<bool>) -> Result<()>
         }
         if present != previous {
             eprintln!(
-                "Waiting for DPDK devices (present: LAN={} WAN={})",
+                "Waiting for DPDK devices (present: first={} second={})",
                 present[0], present[1]
             );
             previous = present;

@@ -31,7 +31,7 @@ record!(Port {
 });
 record!(Config {
     bank: u32,
-    wan: u32,
+    relay_up: u32,
     fallback: u32,
     nacl: u32,
     end: u32,
@@ -49,7 +49,7 @@ record!(Config {
     icmp4: u32,
     icmp6: u32,
     strict: u32,
-    relay: u32,
+    relay_down: u32,
     local_output: u32,
     table_count: u32,
     clamp: u32,

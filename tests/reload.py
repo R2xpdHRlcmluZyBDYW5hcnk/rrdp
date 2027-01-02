@@ -111,6 +111,10 @@ blocked = base + '\n[[routing.rules]]\nprotocol="tcp"\ndestination="*:9431"\nout
 reload(blocked)
 connect(remote, blocked=True)
 reload(base + "\n[invalid", "retained")
+reload(base.replace('action="allow"', 'output="allow"', 1), "action")
+reload(base.replace('\noutput="direct"', '\naction="direct"', 1), "output")
+reload(base.replace('managed_interfaces = [', 'managed_interfaces = ["unused0",'), "managed_interfaces")
+connect(remote, blocked=True)
 reload(base.replace("sessions = 65536", "sessions = 65535"), "routing.conntrack")
 reload(base.replace("early=true", "early=false", 1), "early")
 reload(base + '\n[[routing.rules]]\ngeoip="geoip:missing"\noutput="direct"\n', "GeoIP")
@@ -179,9 +183,9 @@ reload(policy(f'{src},destination="*:9432",output="gaming"', 'destination="*:943
 subprocess.run([sys.executable, "tests/dpdk-policy.py", "mac"], check=True)
 reload(base)
 print(f"{mode}: Ethernet source, destination, IPv4/IPv6 and TUN steering OK")
-acl = base.replace('{interface="eth1",output="allow"}',
-                   '{interface="eth1",protocol="tcp",destination="*:9431",output="drop"},\n'
-                   '    {interface="eth1",output="allow"}')
+acl = base.replace('{interface="eth1",action="allow"}',
+                   '{interface="eth1",protocol="tcp",destination="*:9431",action="drop"},\n'
+                   '    {interface="eth1",action="allow"}')
 assert acl != base
 reload(acl)
 connect(remote, blocked=True)

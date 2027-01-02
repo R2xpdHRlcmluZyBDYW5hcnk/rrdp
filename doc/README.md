@@ -37,7 +37,7 @@ The middle column shows the shipped value where one exists, otherwise a valid ex
 
 Put both optional keys before the first table. Omitted keys use the template defaults. Select `"system"` independently to leave either function to the host. Changes require `rrdp restart`. DPDK validates both keys and ignores them at runtime.
 
-`fq` schedules flows fairly and supports local socket pacing. `fq_codel` adds active queue management for persistent delays. Neither sets a link bandwidth limit. At startup and on device discovery, rrdp uses `tc` on LAN and WAN when routing is enabled and on `flow.interfaces` when receive steering is enabled. Single queues use the root. Multiqueue devices keep an `mq` hierarchy with one scheduler per transmit queue. An implicit `mq 0:` needs a named `mq` root first. Switching may discard queued packets.
+`fq` schedules flows fairly and supports local socket pacing. `fq_codel` adds active queue management for persistent delays. Neither sets a link bandwidth limit. At startup and on device discovery, rrdp uses `tc` on `routing.managed_interfaces` when routing is enabled and on `flow.interfaces` when receive steering is enabled. Single queues use the root. Multiqueue devices keep an `mq` hierarchy with one scheduler per transmit queue. An implicit `mq 0:` needs a named `mq` root first. Switching may discard queued packets.
 
 rrdp manages automatically assigned `pfifo_fast`, `fq` and `fq_codel` queues. It leaves `noqueue` and custom trees alone. Check existing policies with `tc -s qdisc show dev eth0`. Service stop restores queues still owned by rrdp from its journal. Default leaves of a previously named `mq` are restored with explicit handles. Reserve handles `4000:` through `5fff:` and `7000:` for rrdp.
 
@@ -47,13 +47,14 @@ A cgroup v2 eBPF sockops link selects BBR at active and passive TCP establishmen
 
 ## DPDK ports
 
-[AF_PACKET example](../examples/ports.toml) and [PCI example](../examples/ports-pci.toml) are alternative contents of `/etc/rrdp/ports.toml`. Both arrays use LAN first and WAN second. The logical names in `routing` become TAP interfaces. The two physical devices must remain distinct from the TAPs.
+[AF_PACKET example](../examples/ports.toml) and [PCI example](../examples/ports-pci.toml) are alternative contents of `/etc/rrdp/ports.toml`. Each position in `tap`, `wire`, `mac` and optional `prepare_pci` refers to the same device. Array order does not set routing priorities. The two physical devices must remain distinct from the TAPs.
 
 ### `ports.toml`
 
 | Field | Template or example | Meaning |
 | --- | --- | --- |
 | `backend` | `"af_packet"` | `"af_packet"` uses the Linux r8169 driver. `"pci"` expects pre-bound RTL8125 devices using `uio_pci_generic`. No automatic driver rebinding. |
+| `tap` | `["eth1", "eth0"]` | Two distinct TAP names. Include each in `routing.managed_interfaces` or declare it as a named output. |
 | `wire` | `["rrlan", "rrwan"]` | Two capture interface names for AF_PACKET, or two PCI addresses in `dddd:bb:ss.f` form for PCI. |
 | `mac` | `["02:00:00:00:01:01", "02:00:00:00:02:01"]` | Two distinct nonzero unicast Ethernet addresses. Use the operational addresses, including any configured clones. |
 | `prepare_pci`? | `["0000:01:00.0", "0000:02:00.0"]` | AF_PACKET with `serve` only. Two PCI addresses identify the devices that rrdp may rename and isolate. Omit for manually prepared ports. The test value `"veth"` is restricted to virtual pairs in a private network namespace. |
@@ -80,7 +81,7 @@ The effective process affinity includes systemd `AllowedCPUs=` and `CPUAffinity=
 | Field | Template or example | Meaning |
 | --- | --- | --- |
 | `enabled` | `true` | Enables load-based migration of dedicated, active network interrupts with writable affinity. No effect on a PCI polling queue. |
-| `interfaces` | `["eth0", "eth1"]` | Unique interface names. Required to be nonempty when enabled. AF_PACKET maps logical LAN and WAN names to their physical ports. |
+| `interfaces` | `["eth0", "eth1"]` | Unique interface names. Required to be nonempty when enabled. AF_PACKET maps TAP names to their physical ports. |
 | `busy_percent` | `50` | Minimum source CPU usage in percent, 0–100 inclusive. |
 | `gap_points` | `20` | Minimum difference between source and target usage, 1–100 percentage points. |
 | `consecutive` | `2` | Consecutive eligible samples needed for the same binding. At least 1. |
@@ -121,8 +122,7 @@ IRQ and flow interface names use 1–15 ASCII letters, digits, dots, underscores
 | Field | Template or example | Meaning |
 | --- | --- | --- |
 | `enabled` | `true` | Enables policy routing and its state tables. Required in DPDK mode. |
-| `lan` | `"eth1"` | Logical LAN, reserved port ID 0. Must differ from WAN and all output interfaces. |
-| `wan` | `"eth0"` | Logical WAN. Exactly one named output must use this interface. |
+| `managed_interfaces`? | `["eth0", "eth1"]` | Unordered list of persistent ports. Defaults to empty. Reserve a slot even when a port is missing or down. Named outputs also reserve their slots. |
 | `local_output` | `true` | Applies policy on host egress. Linux must first find a route through an attached device. Traffic confined to loopback does not reach this hook. |
 | `auto_interfaces` | `true` | Discovers eligible UP Ethernet, bridge and tunnel interfaces, excluding bridge members and DPDK capture devices. |
 | `import_policy` | `true` | Imports simple source-all Linux fwmark rules with masks before the first unmarked main lookup. Up to 16 layers across both families, tables 1–252. Other selectors may be skipped. |
@@ -133,7 +133,7 @@ IRQ and flow interface names use 1–15 ASCII letters, digits, dots, underscores
 | `forward_ipv6` | `false` | When true, sets `net.ipv6.conf.all.forwarding` to 1. This can affect Linux router advertisement handling. |
 | `default_output` | `"direct"` | Exit for unmatched new flows. `"direct"` looks up the route. A named exit selects that target. `"block"` is only valid in rules. |
 | `rules` | `[ … ]` | Ordered list of up to 256 steering rules, possibly empty. See [match fields](#rules). |
-| `outputs` | `[routing.outputs.uplink]` | Map of unique output names to interface records. Names `direct` and `block` are reserved. |
+| `outputs`? | `[routing.outputs.uplink]` | Map of unique output names to interface records. Names `direct` and `block` are reserved. |
 | `firewall`? | `[routing.firewall]` | Omission allows new connections from both sides with strict checks off. The [one-way example](../examples/one-way.toml) is a section to append once. |
 | `pmtu`? | `[routing.pmtu]` | Path MTU and TCP segment limits. Omitting the entire table selects the packaged table. |
 | `conntrack` | `[routing.conntrack]` | Connection, prefix, fragment and NAT limits. |
@@ -146,6 +146,10 @@ IRQ and flow interface names use 1–15 ASCII letters, digits, dots, underscores
 | `max_bytes` | `67108864` | Maximum cache size in bytes, including local reads. The template allows 64 MiB. |
 | `url` | `geoip.dat` | HTTPS data URL in the [template](../rrdp.toml). The file must contain all referenced groups. |
 | `checksum_url` | `geoip.dat.sha256sum` | HTTPS location of the matching SHA-256 digest. A failed validation keeps the active data. |
+
+The same rules apply on every port. In kernel mode with automatic discovery, a `direct`-only setup needs no named outputs or fixed list. With discovery off, declare each participating interface explicitly. Named outputs can also receive traffic. Up to 63 distinct routing ports can be active or reserved, including relay ports.
+
+For a new transit flow, `output = "direct"` uses the route snapshot, including supported imported policy lookups followed by the main table. A more specific route wins within a table. Without a usable route the flow is dropped. Local `direct` keeps the interface chosen by Linux. To force a particular exit, use its name, for example `output = "uplink"`. A redirect to Ethernet with no explicit gateway uses the matching route or a default gateway belonging to that exit, otherwise it resolves the destination on the link. A missing named exit does not fall back to another one.
 
 ### `[routing.outputs.NAME]`
 
@@ -170,7 +174,7 @@ Routing interface names use 1–15 ASCII letters, digits, dots, underscores, hyp
 | --- | --- | --- |
 | `default` | `"drop"` | Unmatched new traffic is allowed with `"allow"` and denied with `"drop"`. |
 | `strict` | `true` | Enforces stricter state checks for TCP and ICMP echo traffic. |
-| `rules` | `[ … ]` | Up to 256 ordered access rules. Each chooses `"allow"` or `"drop"`. |
+| `rules` | `[ … ]` | Up to 256 ordered access rules. Each requires `action = "allow"` or `action = "drop"`. |
 
 Fields within a rule are combined with AND. The first match in each list wins. The firewall decides admission before steering chooses an exit. An existing session may keep its original exit. Each rule needs a condition and an action.
 
@@ -180,11 +184,12 @@ While local process rules are active, a separate socket creation hook records ma
 
 MAC rules apply to both IPv4 and IPv6. For example, `{mac="02:00:00:00:00:21",protocol="udp",output="direct"}` selects direct routing for UDP from that source MAC. Transit rules see the received frame. Local output rules see the Ethernet header on the original egress. The address identifies the device on the current link. Traffic from another routed network shows the adjacent router’s MAC. MAC conditions never match on interfaces without an Ethernet header, such as TUN.
 
-### Rule fields for both lists
+### Rule fields
 
 | Field | Template or example | Meaning |
 | --- | --- | --- |
-| `output` | `"direct"` | Steering uses `"direct"`, `"block"` or an output name. Firewall rules use `"allow"` or `"drop"`. |
+| `output` | `"direct"` | Required in `routing.rules`. Select `"direct"`, `"block"` or a named output. |
+| `action` | `"allow"` | Required in `routing.firewall.rules`. Select `"allow"` or `"drop"`. |
 | `source`? | `"192.0.2.0/24:1024-65535"` | Source IP, CIDR or wildcard, optionally with a port or inclusive range. |
 | `destination`? | `"[2001:db8::1]:443"` | Destination endpoint. Use brackets for IPv6 with a port. Both endpoints must use the same address family when specified. |
 | `not_destination_port`? | `"8000-8010"` | Excludes a single port or an inclusive range. Ports span 0–65535. |
@@ -203,9 +208,9 @@ MAC rules apply to both IPv4 and IPv6. For example, `{mac="02:00:00:00:00:21",pr
 | `host_input`? | `true` | Matches packets addressed to the router. False excludes host input. |
 | `icmp_type`? | `134` | Type number 0–255. Requires ICMP or ICMPv6. |
 | `hop_limit`? | `255` | Exact IPv4 TTL or IPv6 hop limit from 0 to 255. |
-| `early`? | `false` | Also installs this firewall rule in the WAN boot guard. Requires WAN `interface` and `host_input=true`. Excludes GeoIP, service, process and on-link tests. |
+| `early`? | `false` | Also installs this firewall rule in the boot guard for the specified interface. Requires `interface` and `host_input=true`. Excludes GeoIP, service, process and on-link tests. |
 
-In the full example, a TCP SYN arriving on `eth1` from `192.0.2.25:50000` to `198.51.100.10:443` first passes the LAN firewall rule. Its source port falls inside 1024–65535 and its destination matches the tunnel rule, so rrdp selects `tun0`. A different destination port skips that rule and evaluation continues.
+In the full example, a TCP SYN arriving on `eth1` from `192.0.2.25:50000` to `198.51.100.10:443` first passes the firewall rule for `eth1`. Its source port falls inside 1024–65535 and its destination matches the tunnel rule, so rrdp selects `tun0`. A different destination port skips that rule and evaluation continues.
 
 <a id="state"></a>
 
@@ -271,6 +276,7 @@ Path MTU is the largest IP packet a path can carry without fragmentation. TCP MS
 | Field | Template or example | Meaning |
 | --- | --- | --- |
 | `enabled` | `false` | Opens a local listener for relay registrations. Neither relay has to be running for rrdp to start. |
+| `ports`? | `["eth1", "eth0"]` | Required when enabled. Give the downstream and upstream device names in that order. Relay registration and ARP proxy handling use these roles. They do not select routing exits. |
 | `socket` | `"rrdp.control"` | Abstract Unix socket name without the leading display character `@`. Match `RELAY_IO_SOCKET` in the relay unit. |
 | `socket_context` | `""` | Optional SELinux socket creation context. Empty uses the domain default. |
 | `ipv4_service` | `"ipv4-relay.service"` | Unit under `system.slice` permitted to request IPv4 roles. |
